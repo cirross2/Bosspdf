@@ -271,6 +271,16 @@ export component AppWindow inherits Window {
     in-out property <float> text-pt: 14;
     in-out property <bool> text-bold: false;
     in-out property <color> text-color: #000000;
+    // 글 상자·도형의 외곽선과 채우기 (fill-alpha는 채우기 진하기 0~1, 막대에는 투명도로 보인다)
+    in-out property <bool> line-on: false;
+    in-out property <color> line-color: #FF3B30;
+    in-out property <float> line-pt: 1.5;
+    in-out property <bool> fill-on: false;
+    in-out property <color> fill-color: #FFD60A;
+    in-out property <float> fill-alpha: 0.5;
+    // 지금 띄운 상자가 도형이면 1(사각형)·2(타원), 글 상자면 0. shape-kind는 새로 그릴 모양.
+    in-out property <int> obj-shape: 0;
+    in-out property <int> shape-kind: 1;
     property <bool> font-list-open: false;
     property <bool> text-tool: root.tool == 1 || root.tool == 5;
     property <length> text-size: root.text-pt * root.zoom-px * 1px;
@@ -299,6 +309,8 @@ export component AppWindow inherits Window {
     callback text-pick(page: int, x: length, y: length);
     // 글 상자 입력을 Esc로 버렸다
     callback text-cancelled();
+    // 다시 연 도형을 Delete로 지웠다
+    callback text-deleted();
     callback need-fonts();
     // 내보내기 창
     in-out property <bool> export-open: false;
@@ -313,6 +325,8 @@ export component AppWindow inherits Window {
     // 정보 창 (버전, 업데이트 확인, 암호 없이 저장)
     in-out property <bool> info-open: false;
     in property <string> app-version: "";
+    // 문서 없이 켰을 때 첫 화면에 보이는 최근 업데이트 내역
+    in property <string> whats-new: "";
     in property <bool> doc-encrypted: false;
     callback check-update();
     callback save-unlocked();
@@ -398,8 +412,12 @@ export component AppWindow inherits Window {
     }
     changed tool => {
         // 바뀐 도구의 입력창이면 그대로 둔다(이 알림은 늦게 오므로 바꾼 직후 새로 띄운 입력창일 수 있다)
-        if (root.text-page >= 0 && (root.text-boxed ? root.tool != 1 : root.tool != 5)) {
+        if (root.text-page >= 0 && (root.obj-shape != 0 ? root.tool != 6 : root.text-boxed ? root.tool != 1 : root.tool != 5)) {
             root.accept-editor();
+        }
+        // 도형은 선도 채우기도 없으면 안 보이므로 처음엔 선을 켠다
+        if (root.tool == 6 && !root.line-on && !root.fill-on) {
+            root.line-on = true;
         }
         root.font-list-open = false;
         if (root.text-tool) {
@@ -440,6 +458,7 @@ export component AppWindow inherits Window {
         root.text-current = "";
         root.text-w = 0px;
         root.text-h = 0px;
+        root.obj-shape = 0;
     }
 
     // 떠 있는 글 상자의 내용을 넣고 닫는다 (다른 곳을 누르거나 도구를 바꿀 때)
@@ -860,6 +879,16 @@ export component AppWindow inherits Window {
                         }
                     }
 
+                    IconButton {
+                        icon: @image-url("icons/shape.svg");
+                        tip: "도형 (드래그해서 그리기, 그린 도형을 다시 누르면 고치기)";
+                        enabled: root.has-doc;
+                        active: root.tool == 6;
+                        clicked => {
+                            root.pick-tool(6);
+                        }
+                    }
+
                     RailSeparator { }
 
                     IconButton {
@@ -1181,6 +1210,27 @@ export component AppWindow inherits Window {
                                             root.text-boxed = true;
                                             root.text-page = p.index;
                                             root.text-pick(p.index, self.mouse-x, self.mouse-y);
+                                        } else if (root.tool == 6) {
+                                            root.accept-editor();
+                                            if (abs(self.mouse-x - self.pressed-x) < 5px && abs(self.mouse-y - self.pressed-y) < 5px) {
+                                                // 누르기만 했으면: 그 자리의 도형을 다시 열거나(Rust가 찾으면 바꿔 줌) 기본 크기로 만든다
+                                                root.text-x = min(self.mouse-x, max(0px, p.w - 120px));
+                                                root.text-y = min(self.mouse-y, max(0px, p.h - 80px));
+                                                root.text-w = min(120px, p.w);
+                                                root.text-h = min(80px, p.h);
+                                                root.obj-shape = root.shape-kind;
+                                                root.text-boxed = true;
+                                                root.text-page = p.index;
+                                                root.text-pick(p.index, self.mouse-x, self.mouse-y);
+                                            } else {
+                                                root.text-x = max(0px, min(self.pressed-x, self.mouse-x));
+                                                root.text-y = max(0px, min(self.pressed-y, self.mouse-y));
+                                                root.text-w = min(p.w, max(self.pressed-x, self.mouse-x)) - root.text-x;
+                                                root.text-h = min(p.h, max(self.pressed-y, self.mouse-y)) - root.text-y;
+                                                root.obj-shape = root.shape-kind;
+                                                root.text-boxed = true;
+                                                root.text-page = p.index;
+                                            }
                                         } else if (root.tool == 2 || root.tool == 3 || root.tool == 5) {
                                             root.edit-rect(p.index, self.pressed-x, self.pressed-y, self.mouse-x, self.mouse-y);
                                         }
@@ -1206,6 +1256,18 @@ export component AppWindow inherits Window {
                             border-color: Theme.accent;
                         }
 
+                        // 도형을 끄는 동안의 미리보기
+                        if edit-touch.pressed && root.tool == 6: Rectangle {
+                            x: min(edit-touch.pressed-x, edit-touch.mouse-x);
+                            y: min(edit-touch.pressed-y, edit-touch.mouse-y);
+                            width: max(edit-touch.pressed-x, edit-touch.mouse-x) - self.x;
+                            height: max(edit-touch.pressed-y, edit-touch.mouse-y) - self.y;
+                            border-width: 1px;
+                            border-color: Theme.accent;
+                            border-radius: root.shape-kind == 2 ? min(self.width, self.height) / 2 : 0px;
+                            background: root.fill-on ? root.fill-color.with-alpha(root.fill-alpha) : transparent;
+                        }
+
                         // 손글씨 미리보기
                         if root.pen-page == p.index && root.pen-path != "": Path {
                             width: 100%;
@@ -1220,7 +1282,7 @@ export component AppWindow inherits Window {
 
                         // 텍스트 입력창 (추가·수정 공용). Enter 적용, Shift+Enter 줄바꿈, Esc 취소
                         // 글 상자(추가)는 상자 폭에서 줄이 바뀌고, 위 손잡이로 옮기고 오른쪽 아래 모서리로 크기를 바꾼다
-                        if root.text-page == p.index: Rectangle {
+                        if root.text-page == p.index && root.obj-shape == 0: Rectangle {
                             // 글 상자 안의 글 높이(줄 바꿈 포함)를 재서 상자를 늘린다
                             measure := Text {
                                 visible: false;
@@ -1240,6 +1302,17 @@ export component AppWindow inherits Window {
                             height: root.text-boxed
                                 ? max(root.text-h, measure.preferred-height, root.text-size * 1.2) + 16px + 22px
                                 : max(root.text-size * 1.5 + 22px, root.text-h + 26px) + 22px;
+
+                            // 테두리·채우기 미리보기(넣으면 글 둘레에 BOX_PAD 4pt 띄워 그려진다)
+                            property <length> frame-pad: (4 + (root.line-on ? root.line-pt / 2 : 0)) * root.zoom-px * 1px;
+                            property <length> frame-h: max(root.text-h, measure.preferred-height, root.text-size * 1.2);
+                            if root.text-boxed && root.fill-on: Rectangle {
+                                x: 8px - parent.frame-pad;
+                                y: 8px - parent.frame-pad;
+                                width: root.text-w + 2 * parent.frame-pad;
+                                height: parent.frame-h + 2 * parent.frame-pad;
+                                background: root.fill-color.with-alpha(root.fill-alpha);
+                            }
 
                             editor := TextEdit {
                                 width: 100%;
@@ -1273,6 +1346,15 @@ export component AppWindow inherits Window {
                                     self.focus();
                                     self.select-all();
                                 }
+                            }
+
+                            if root.text-boxed && root.line-on: Rectangle {
+                                x: 8px - parent.frame-pad;
+                                y: 8px - parent.frame-pad;
+                                width: root.text-w + 2 * parent.frame-pad;
+                                height: parent.frame-h + 2 * parent.frame-pad;
+                                border-width: max(1px, root.line-pt * root.zoom-px * 1px);
+                                border-color: root.line-color;
                             }
 
                             // 옮기기 손잡이
@@ -1335,6 +1417,138 @@ export component AppWindow inherits Window {
                                 }
                             }
                         }
+
+                        // 도형 상자: 몸통이나 위 손잡이를 끌어 옮기고, 오른쪽 아래 모서리로 크기. Enter 적용, Esc 취소, Delete 지우기
+                        if root.text-page == p.index && root.obj-shape != 0: Rectangle {
+                            x: root.text-x;
+                            y: root.text-y;
+                            width: root.text-w;
+                            height: root.text-h;
+                            property <float> vw: max(1, self.width / 1px);
+                            property <float> vh: max(1, self.height / 1px);
+
+                            Path {
+                                width: 100%;
+                                height: 100%;
+                                viewbox-width: parent.vw;
+                                viewbox-height: parent.vh;
+                                commands: root.obj-shape == 2
+                                    ? "M 0 " + parent.vh / 2 + " A " + parent.vw / 2 + " " + parent.vh / 2 + " 0 1 0 " + parent.vw + " " + parent.vh / 2 + " A " + parent.vw / 2 + " " + parent.vh / 2 + " 0 1 0 0 " + parent.vh / 2 + " Z"
+                                    : "M 0 0 L " + parent.vw + " 0 L " + parent.vw + " " + parent.vh + " L 0 " + parent.vh + " Z";
+                                fill: root.fill-on ? root.fill-color.with-alpha(root.fill-alpha) : transparent;
+                                stroke: root.line-on ? root.line-color : transparent;
+                                stroke-width: root.line-on ? root.line-pt * root.zoom-px * 1px : 0px;
+                            }
+
+                            // 고르는 중 표시
+                            Rectangle {
+                                x: -3px;
+                                y: -3px;
+                                width: parent.width + 6px;
+                                height: parent.height + 6px;
+                                border-width: 1px;
+                                border-color: Theme.accent;
+                            }
+
+                            shape-keys := FocusScope {
+                                init => {
+                                    self.focus();
+                                }
+                                key-pressed(event) => {
+                                    if (event.text == Key.Return) {
+                                        root.accept-editor();
+                                        keys.focus();
+                                        return accept;
+                                    }
+                                    if (event.text == Key.Escape) {
+                                        root.text-cancelled();
+                                        root.close-editor();
+                                        keys.focus();
+                                        return accept;
+                                    }
+                                    if (event.text == Key.Delete || event.text == Key.Backspace) {
+                                        root.text-deleted();
+                                        root.close-editor();
+                                        keys.focus();
+                                        return accept;
+                                    }
+                                    return reject;
+                                }
+                                // 몸통을 끌면 옮겨진다
+                                TouchArea {
+                                    mouse-cursor: MouseCursor.move;
+                                    moved => {
+                                        if (self.pressed) {
+                                            root.text-x = max(0px, min(p.w - root.text-w, root.text-x + self.mouse-x - self.pressed-x));
+                                            root.text-y = max(0px, min(p.h - root.text-h, root.text-y + self.mouse-y - self.pressed-y));
+                                        }
+                                    }
+                                    clicked => {
+                                        shape-keys.focus();
+                                    }
+                                }
+                            }
+
+                            // 옮기기 손잡이
+                            Rectangle {
+                                x: 0px;
+                                y: -18px;
+                                width: 40px;
+                                height: 14px;
+                                border-radius: 5px;
+                                background: Theme.accent;
+                                Rectangle {
+                                    width: 16px;
+                                    height: 4px;
+                                    border-width: 1px;
+                                    border-color: white;
+                                }
+                                TouchArea {
+                                    mouse-cursor: MouseCursor.move;
+                                    moved => {
+                                        if (self.pressed) {
+                                            root.text-x = max(0px, min(p.w - root.text-w, root.text-x + self.mouse-x - self.pressed-x));
+                                            root.text-y = max(0px, min(p.h - root.text-h, root.text-y + self.mouse-y - self.pressed-y));
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 크기 손잡이
+                            Rectangle {
+                                x: parent.width - 6px;
+                                y: parent.height - 6px;
+                                width: 12px;
+                                height: 12px;
+                                border-radius: 3px;
+                                background: white;
+                                border-width: 1.5px;
+                                border-color: Theme.accent;
+                                TouchArea {
+                                    mouse-cursor: MouseCursor.nwse-resize;
+                                    moved => {
+                                        if (self.pressed) {
+                                            root.text-w = max(6px, min(p.w - root.text-x, root.text-w + self.mouse-x - self.pressed-x));
+                                            root.text-h = max(6px, min(p.h - root.text-y, root.text-h + self.mouse-y - self.pressed-y));
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle {
+                                y: parent.height + 10px;
+                                height: 18px;
+                                width: shape-hint.preferred-width + 14px;
+                                x: 0px;
+                                border-radius: 9px;
+                                background: #1D1D1FCC;
+                                shape-hint := Text {
+                                    text: "Enter 적용 · Esc 취소 · Delete 지우기 · 끌어서 옮기기 · 모서리로 크기";
+                                    color: white;
+                                    font-size: 10px;
+                                }
+                            }
+                        }
                     }
                 }
 
@@ -1363,6 +1577,36 @@ export component AppWindow inherits Window {
                             text: "PDF 열기";
                             clicked => {
                                 root.open-clicked();
+                            }
+                        }
+                    }
+
+                    if root.whats-new != "": HorizontalLayout {
+                        alignment: center;
+                        padding-top: 18px;
+                        news-card := Rectangle {
+                            width: min(480px, root.width - 80px);
+                            height: news-body.preferred-height;
+                            background: Theme.card-bg;
+                            border-radius: 14px;
+                            border-width: 1px;
+                            border-color: Theme.border-subtle;
+                            news-body := VerticalLayout {
+                                padding: 18px;
+                                spacing: 8px;
+                                Text {
+                                    text: "최근 업데이트";
+                                    font-size: 15px;
+                                    font-weight: 700;
+                                    color: Theme.text-primary;
+                                }
+                                Text {
+                                    text: root.whats-new;
+                                    width: news-card.width - 36px;
+                                    wrap: word-wrap;
+                                    font-size: 13px;
+                                    color: Theme.text-secondary;
+                                }
                             }
                         }
                     }
@@ -1598,6 +1842,253 @@ export component AppWindow inherits Window {
                     }
                 }
 
+                // 외곽선·채우기 막대 (텍스트 추가·도형 도구일 때)
+                Rectangle {
+                    visible: (root.tool == 1 || root.tool == 6) && root.has-doc;
+                    x: (parent.width - self.width) / 2;
+                    y: root.tool == 1 ? 62px : 12px;
+                    width: style-layout.preferred-width;
+                    height: 40px;
+                    border-radius: 11px;
+                    background: Theme.card-bg;
+                    border-width: 1px;
+                    border-color: Theme.border-subtle;
+                    drop-shadow-blur: 18px;
+                    drop-shadow-offset-y: 4px;
+                    drop-shadow-color: #00000040;
+
+                    TouchArea { }
+
+                    style-layout := HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        padding-top: 5px;
+                        padding-bottom: 5px;
+                        spacing: 5px;
+
+                        // 도형 모양
+                        for k in (root.tool == 6 ? [{ id: 1, name: "사각형" }, { id: 2, name: "타원" }] : []): Rectangle {
+                            width: kind-text.preferred-width + 18px;
+                            border-radius: 7px;
+                            background: root.shape-kind == k.id ? Theme.accent-tint : (kind-touch.has-hover ? Theme.hover : transparent);
+                            kind-text := Text {
+                                text: k.name;
+                                color: root.shape-kind == k.id ? Theme.accent : Theme.text-primary;
+                                font-weight: root.shape-kind == k.id ? 600 : 400;
+                            }
+                            kind-touch := TouchArea {
+                                clicked => {
+                                    root.shape-kind = k.id;
+                                    if (root.obj-shape != 0) {
+                                        root.obj-shape = k.id;
+                                    }
+                                }
+                            }
+                        }
+                        if root.tool == 6: Rectangle {
+                            width: 1px;
+                            Rectangle {
+                                height: 18px;
+                                background: Theme.border-standard;
+                            }
+                        }
+
+                        Text {
+                            text: "외곽선";
+                            vertical-alignment: center;
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                        }
+                        // 색 고르기: 맨 앞은 '없음'
+                        for c[i] in [#00000000, #000000, #FF3B30, #007AFF, #34C759, #FF9500]: Rectangle {
+                            width: 24px;
+                            property <bool> on: i == 0 ? !root.line-on : root.line-on && root.line-color == c;
+                            Rectangle {
+                                width: 18px;
+                                height: 18px;
+                                border-radius: 9px;
+                                background: i == 0 ? Theme.card-bg : c;
+                                border-width: i == 0 ? 1px : 0px;
+                                border-color: Theme.border-standard;
+                            }
+                            if i == 0: Path {
+                                width: 18px;
+                                height: 18px;
+                                viewbox-width: 18;
+                                viewbox-height: 18;
+                                commands: "M 4 14 L 14 4";
+                                stroke: #FF3B30;
+                                stroke-width: 1.5px;
+                            }
+                            Rectangle {
+                                visible: parent.on;
+                                width: 24px;
+                                height: 24px;
+                                border-radius: 12px;
+                                border-width: 2px;
+                                border-color: Theme.accent;
+                            }
+                            TouchArea {
+                                clicked => {
+                                    if (i == 0) {
+                                        root.line-on = false;
+                                    } else {
+                                        root.line-on = true;
+                                        root.line-color = c;
+                                    }
+                                }
+                            }
+                        }
+                        // 선 굵기
+                        Rectangle {
+                            width: 22px;
+                            border-radius: 7px;
+                            background: lw-minus.has-hover ? Theme.hover : transparent;
+                            Text {
+                                text: "−";
+                                font-size: 15px;
+                                color: Theme.text-primary;
+                            }
+                            lw-minus := TouchArea {
+                                clicked => {
+                                    root.line-pt = max(0.5, root.line-pt - 0.5);
+                                }
+                            }
+                        }
+                        Text {
+                            text: Math.round(root.line-pt * 10) / 10 + "pt";
+                            vertical-alignment: center;
+                            horizontal-alignment: center;
+                            min-width: 38px;
+                            color: Theme.text-primary;
+                            font-size: 12px;
+                        }
+                        Rectangle {
+                            width: 22px;
+                            border-radius: 7px;
+                            background: lw-plus.has-hover ? Theme.hover : transparent;
+                            Text {
+                                text: "+";
+                                font-size: 15px;
+                                color: Theme.text-primary;
+                            }
+                            lw-plus := TouchArea {
+                                clicked => {
+                                    root.line-pt = min(12, root.line-pt + 0.5);
+                                }
+                            }
+                        }
+
+                        Rectangle {
+                            width: 1px;
+                            Rectangle {
+                                height: 18px;
+                                background: Theme.border-standard;
+                            }
+                        }
+
+                        Text {
+                            text: "채우기";
+                            vertical-alignment: center;
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                        }
+                        for c[i] in [#00000000, #FFFFFF, #FFD60A, #FF3B30, #007AFF, #34C759]: Rectangle {
+                            width: 24px;
+                            property <bool> on: i == 0 ? !root.fill-on : root.fill-on && root.fill-color == c;
+                            Rectangle {
+                                width: 18px;
+                                height: 18px;
+                                border-radius: 9px;
+                                background: i == 0 ? Theme.card-bg : c;
+                                border-width: i <= 1 ? 1px : 0px;
+                                border-color: Theme.border-standard;
+                            }
+                            if i == 0: Path {
+                                width: 18px;
+                                height: 18px;
+                                viewbox-width: 18;
+                                viewbox-height: 18;
+                                commands: "M 4 14 L 14 4";
+                                stroke: #FF3B30;
+                                stroke-width: 1.5px;
+                            }
+                            Rectangle {
+                                visible: parent.on;
+                                width: 24px;
+                                height: 24px;
+                                border-radius: 12px;
+                                border-width: 2px;
+                                border-color: Theme.accent;
+                            }
+                            TouchArea {
+                                clicked => {
+                                    if (i == 0) {
+                                        root.fill-on = false;
+                                    } else {
+                                        root.fill-on = true;
+                                        root.fill-color = c;
+                                    }
+                                }
+                            }
+                        }
+                        // 채우기 투명도 (0~95%)
+                        Text {
+                            text: "투명도";
+                            vertical-alignment: center;
+                            color: Theme.text-secondary;
+                            font-size: 12px;
+                        }
+                        alpha-track := Rectangle {
+                            width: 96px;
+                            property <float> t: 1 - root.fill-alpha;
+                            Rectangle {
+                                height: 4px;
+                                border-radius: 2px;
+                                background: Theme.border-standard;
+                            }
+                            Rectangle {
+                                x: 0px;
+                                height: 4px;
+                                width: parent.width * parent.t / 0.95;
+                                border-radius: 2px;
+                                background: Theme.accent;
+                            }
+                            Rectangle {
+                                x: (parent.width - 14px) * parent.t / 0.95;
+                                width: 14px;
+                                height: 14px;
+                                border-radius: 7px;
+                                background: white;
+                                drop-shadow-blur: 3px;
+                                drop-shadow-color: #00000050;
+                            }
+                            alpha-touch := TouchArea {
+                                function set-at(x: length) {
+                                    root.fill-alpha = 1 - Math.round(max(0, min(0.95, x / self.width * 0.95)) * 20) / 20;
+                                }
+                                pointer-event(e) => {
+                                    if (e.kind == PointerEventKind.down) {
+                                        self.set-at(self.mouse-x);
+                                    }
+                                }
+                                moved => {
+                                    if (self.pressed) {
+                                        self.set-at(self.mouse-x);
+                                    }
+                                }
+                            }
+                        }
+                        Text {
+                            text: Math.round((1 - root.fill-alpha) * 100) + "%";
+                            vertical-alignment: center;
+                            min-width: 34px;
+                            color: Theme.text-primary;
+                            font-size: 12px;
+                        }
+                    }
+                }
+
                 // 글꼴 목록
                 Rectangle {
                     visible: root.font-list-open && root.text-tool && root.has-doc;
@@ -1642,7 +2133,7 @@ export component AppWindow inherits Window {
                 Rectangle {
                     visible: root.toast != "";
                     x: (parent.width - self.width) / 2;
-                    y: root.text-tool ? (root.search-visible ? 116px : 66px) : (root.search-visible ? 66px : 18px);
+                    y: 18px + ((root.text-tool ? 1 : 0) + (root.tool == 1 || root.tool == 6 ? 1 : 0) + (root.search-visible ? 1 : 0)) * 48px;
                     width: toast-text.preferred-width + 36px;
                     height: 36px;
                     border-radius: 18px;

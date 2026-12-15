@@ -189,6 +189,14 @@ fn tick(run: &mut Run) {
                 run.settle_ticks = 0;
                 return;
             }
+            if std::env::var_os("BOSSPDF_SHAPE_TEST").is_some() {
+                app.set_zoom(None);
+                app.goto_page(0);
+                run.step = 70;
+                run.step_started = Instant::now();
+                run.settle_ticks = 0;
+                return;
+            }
             if std::env::var_os("BOSSPDF_TEXTBOX_TEST").is_some() {
                 app.set_zoom(None);
                 app.goto_page(0);
@@ -290,6 +298,137 @@ fn tick(run: &mut Run) {
         68 => {
             run.report.push(format!("Esc 뒤 저장본: {}", text_objects_in(&format!("{}/textbox_esc.pdf", run.dir))));
             let shot = snapshot(run, "tb5_after_esc");
+            run.report.push(format!("화면: {shot}"));
+            finish(run);
+            return;
+        }
+        // ---- 도형·테두리 시험(BOSSPDF_SHAPE_TEST): 끌어서 그리기 → 다시 눌러 옮기고 크기·모양 바꾸기 → 글 상자 테두리·채우기 → Delete
+        70 => {
+            ui.set_tool(6);
+            ui.set_line_on(true);
+            ui.set_line_color(slint::Color::from_rgb_u8(255, 59, 48));
+            ui.set_line_pt(3.0);
+            ui.set_fill_on(true);
+            ui.set_fill_color(slint::Color::from_rgb_u8(0, 122, 255));
+            ui.set_fill_alpha(0.4);
+            if let (Some(a), Some(b)) = (page_point(&app, 0, 0.2, 0.2), page_point(&app, 0, 0.5, 0.35)) {
+                mouse_drag(&app, &[a, LogicalPosition::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0), b]);
+            }
+            run.report.push(format!(
+                "도형 그리기: 상자 {} 모양 {} 크기 {:.0}x{:.0}",
+                ui.get_text_page() == 0,
+                ui.get_obj_shape(),
+                ui.get_text_w(),
+                ui.get_text_h()
+            ));
+        }
+        71 => {
+            let shot = snapshot(run, "sh1_drawing");
+            run.report.push(format!("화면: {shot}"));
+            press(&app, Key::Return);
+        }
+        72 => {
+            let shot = snapshot(run, "sh2_added");
+            run.report.push(format!("넣은 뒤: 상자 닫힘 {}, 화면 {shot}", ui.get_text_page() == -1));
+            if let Some(p) = page_point(&app, 0, 0.35, 0.27) {
+                mouse_drag(&app, &[p, p]);
+            }
+        }
+        73 => {
+            run.report.push(format!(
+                "다시 누름: 모양 {} 자리 ({:.0}, {:.0}) {:.0}x{:.0}, 선 {} {:.1}pt, 채우기 {} 진하기 {:.2}, 고치는 중 {:?}",
+                ui.get_obj_shape(),
+                ui.get_text_x(),
+                ui.get_text_y(),
+                ui.get_text_w(),
+                ui.get_text_h(),
+                ui.get_line_on(),
+                ui.get_line_pt(),
+                ui.get_fill_on(),
+                ui.get_fill_alpha(),
+                app.st.borrow().text_object
+            ));
+            let shot = snapshot(run, "sh3_reopened");
+            run.report.push(format!("화면: {shot}"));
+            // 몸통을 끌어 옮기고, 모서리로 줄이고, 타원으로 바꾼다
+            let (x, y, w, h) = (ui.get_text_x(), ui.get_text_y(), ui.get_text_w(), ui.get_text_h());
+            if let Some(origin) = page_point(&app, 0, 0.0, 0.0) {
+                let a = LogicalPosition::new(origin.x + x + w / 2.0, origin.y + y + h / 2.0);
+                mouse_drag(&app, &[a, LogicalPosition::new(a.x + 30.0, a.y + 20.0), LogicalPosition::new(a.x + 60.0, a.y + 40.0)]);
+                let (x, y) = (ui.get_text_x(), ui.get_text_y());
+                let c = LogicalPosition::new(origin.x + x + w, origin.y + y + h);
+                mouse_drag(&app, &[c, LogicalPosition::new(c.x - 20.0, c.y + 15.0), LogicalPosition::new(c.x - 40.0, c.y + 30.0)]);
+            }
+            ui.set_shape_kind(2);
+            ui.set_obj_shape(2);
+            run.report.push(format!("옮기고 크기: ({x:.0}, {y:.0}) {w:.0}x{h:.0} → ({:.0}, {:.0}) {:.0}x{:.0}", ui.get_text_x(), ui.get_text_y(), ui.get_text_w(), ui.get_text_h()));
+            press(&app, Key::Return);
+        }
+        74 => {
+            let shot = snapshot(run, "sh4_ellipse");
+            run.report.push(format!("타원으로 고친 뒤: {shot}"));
+            app.save(Some(format!("{}/shapes.pdf", run.dir)));
+        }
+        75 => {
+            run.report.push(format!("저장본: {}", boxes_in(&format!("{}/shapes.pdf", run.dir))));
+            // 글 상자에 파란 테두리, 노란 채우기(투명도 30%)
+            ui.set_tool(1);
+            ui.set_line_on(true);
+            ui.set_line_color(slint::Color::from_rgb_u8(0, 122, 255));
+            ui.set_line_pt(1.5);
+            ui.set_fill_on(true);
+            ui.set_fill_color(slint::Color::from_rgb_u8(255, 214, 10));
+            ui.set_fill_alpha(0.7);
+            if let Some(p) = page_point(&app, 0, 0.15, 0.62) {
+                mouse_drag(&app, &[p, p]);
+            }
+        }
+        76 => {
+            let shot = snapshot(run, "sh5_textbox_editing");
+            run.report.push(format!("테두리 글 상자 입력 중: {shot}"));
+            type_text(&app, "테두리와 채우기가 있는 글 상자");
+        }
+        77 => {
+            let shot = snapshot(run, "sh6_textbox_added");
+            run.report.push(format!("넣은 뒤: {shot}"));
+            // 다시 열어 값 확인 후 Esc
+            ui.set_line_on(false);
+            ui.set_fill_on(false);
+            if let Some(p) = page_point(&app, 0, 0.16, 0.625) {
+                mouse_drag(&app, &[p, p]);
+            }
+        }
+        78 => {
+            run.report.push(format!(
+                "글 상자 다시 열기: 내용 \"{}\", 선 {} 채우기 {} 진하기 {:.2}",
+                ui.get_text_initial(),
+                ui.get_line_on(),
+                ui.get_fill_on(),
+                ui.get_fill_alpha()
+            ));
+            press(&app, Key::Escape);
+        }
+        79 => {
+            // 타원을 다시 열어 Delete로 지운다
+            ui.set_tool(6);
+            let saved = mupdf::pdf::PdfDocument::open(&format!("{}/shapes.pdf", run.dir)).map(|d| crate::engine::text_objects(&d, 0)).unwrap_or_default();
+            let zoom = app.st.borrow().zoom;
+            if let (Some(o), Some(origin)) = (saved.iter().find(|o| o.boxed.shape == 2), page_point(&app, 0, 0.0, 0.0)) {
+                let p = LogicalPosition::new(origin.x + (o.rect[0] + o.rect[2]) / 2.0 * zoom, origin.y + (o.rect[1] + o.rect[3]) / 2.0 * zoom);
+                mouse_drag(&app, &[p, p]);
+            }
+        }
+        80 => {
+            run.report.push(format!("지우기 전: 모양 {} 고치는 중 {:?}", ui.get_obj_shape(), app.st.borrow().text_object));
+            press(&app, Key::Delete);
+        }
+        81 => {
+            ui.set_tool(0);
+            app.save(Some(format!("{}/shapes_del.pdf", run.dir)));
+        }
+        82 => {
+            run.report.push(format!("Delete 뒤 저장본: {}", boxes_in(&format!("{}/shapes_del.pdf", run.dir))));
+            let shot = snapshot(run, "sh7_after_delete");
             run.report.push(format!("화면: {shot}"));
             finish(run);
             return;
@@ -688,6 +827,39 @@ fn text_objects_in(path: &str) -> String {
     let list: Vec<String> = objects.iter().map(|o| format!("\"{}\" [{:.0}, {:.0}, {:.0}, {:.0}] {}pt {} 굵게 {}", o.text, o.rect[0], o.rect[1], o.rect[2], o.rect[3], o.style.size, o.family, o.bold)).collect();
     let found = objects.iter().all(|o| o.text.split_whitespace().all(|w| page_text.contains(w)));
     format!("글 상자 {}개 {:?}, 쪽 글자에 모두 있음 {found}", objects.len(), list)
+}
+
+/// 저장한 PDF 첫 쪽의 글 상자·도형과 테두리·채우기
+fn boxes_in(path: &str) -> String {
+    let Ok(doc) = mupdf::pdf::PdfDocument::open(path) else { return format!("{path} 열기 실패") };
+    let objects = crate::engine::text_objects(&doc, 0);
+    let list: Vec<String> = objects
+        .iter()
+        .map(|o| {
+            let b = &o.boxed;
+            format!(
+                "{} \"{}\" [{:.0}, {:.0}, {:.0}, {:.0}] 선 {:?} {:.1}pt 채우기 {:?} 진하기 {:.2}",
+                ["글 상자", "사각형", "타원"][b.shape as usize % 3],
+                o.text,
+                o.rect[0],
+                o.rect[1],
+                o.rect[2],
+                o.rect[3],
+                b.line,
+                b.line_width,
+                b.fill,
+                b.fill_opacity
+            )
+        })
+        .collect();
+    format!("{}개 {:?}", objects.len(), list)
+}
+
+fn press(app: &App, key: Key) {
+    let Some(ui) = app.ui() else { return };
+    let text: SharedString = key.into();
+    ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+    ui.window().dispatch_event(WindowEvent::KeyReleased { text });
 }
 
 fn finish(run: &mut Run) {

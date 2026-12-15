@@ -20,9 +20,20 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{self, Sender};
 use std::sync::Mutex;
 
-use engine::{EditOp, Evt, PageOp, PixelBuf, Req, TextInfo, TextObject, TextStyle};
+use engine::{BoxStyle, EditOp, Evt, PageOp, PixelBuf, Req, TextInfo, TextObject, TextStyle};
 use slint::{ComponentHandle, Image, Model, ModelRc, VecModel};
 
+/// 서식 막대의 선·채우기와 지금 고치는 도형 모양(0이면 글 상자)
+fn box_style(ui: &AppWindow) -> BoxStyle {
+    let rgb = |c: slint::Color| [c.red() as f32 / 255.0, c.green() as f32 / 255.0, c.blue() as f32 / 255.0];
+    BoxStyle {
+        shape: ui.get_obj_shape().clamp(0, 2) as u8,
+        line: ui.get_line_on().then(|| rgb(ui.get_line_color())),
+        line_width: ui.get_line_pt().clamp(0.25, 24.0),
+        fill: ui.get_fill_on().then(|| rgb(ui.get_fill_color())),
+        fill_opacity: ui.get_fill_alpha().clamp(0.05, 1.0),
+    }
+}
 slint::include_modules!();
 
 /// 100% 배율에서 1pt가 차지하는 논리 픽셀 (96dpi 기준)
@@ -1002,18 +1013,20 @@ impl App {
         let replace = self.st.borrow_mut().replace.take().filter(|r| replacing && r.page == page);
         let reopened = self.st.borrow_mut().text_object.take();
         if !replacing {
-            if text.trim().is_empty() {
+            let Some(ui) = self.ui() else { return };
+            let boxed = box_style(&ui);
+            if text.trim().is_empty() && boxed.shape == 0 {
                 return; // 고치던 글 상자를 비웠으면 이미 빠져 있다
             }
             let Some(style) = self.current_text_style() else {
                 self.toast("사용할 수 있는 글꼴을 찾지 못했습니다");
                 return;
             };
-            let Some(ui) = self.ui() else { return };
             let zoom = self.st.borrow().zoom.max(0.01);
-            let rect = [x / zoom, y / zoom, (x + w.max(4.0)) / zoom, (y + h.max(0.0)) / zoom];
+            let rect = [x / zoom, y / zoom, (x + w.max(4.0)) / zoom, (y + h.max(if boxed.shape != 0 { 4.0 } else { 0.0 })) / zoom];
             let (family, bold) = (ui.get_text_font().to_string(), ui.get_text_bold());
-            self.send_edit(EditOp::TextBox { page, rect, text, style, family, bold, replace: None, join_undo: reopened == Some(page) });
+            let text = if boxed.shape != 0 { String::new() } else { text };
+            self.send_edit(EditOp::TextBox { page, rect, text, style, family, bold, boxed, replace: None, join_undo: reopened == Some(page) });
             return;
         }
         if text.trim().is_empty() && replace.is_none() {
@@ -1043,7 +1056,13 @@ impl App {
             let st = self.st.borrow();
             (st.doc_id, st.zoom.max(0.01))
         };
-        let _ = self.tx.send(Req::TextObjectAt { doc_id, page, x: x / zoom, y: y / zoom });
+        let shapes = self.ui().is_some_and(|ui| ui.get_obj_shape() != 0);
+        let _ = self.tx.send(Req::TextObjectAt { doc_id, page, x: x / zoom, y: y / zoom, shapes });
+    }
+
+    /// 다시 연 도형을 Delete로 지웠을 때: 이미 빠져 있으므로 다시 넣지 않는다(실행 취소로 되돌릴 수 있다)
+    pub fn delete_text_object(&self) {
+        self.st.borrow_mut().text_object = None;
     }
 
     /// 누른 자리에 글 상자가 있으면: 입력창을 그 글 상자 자리·크기·서식·내용으로 바꾸고, 쪽에서는 그 글 상자를 뺀다(넣을 때 다시 그린다)
@@ -1058,16 +1077,37 @@ impl App {
             st.zoom.max(0.01)
         };
         // 그새 입력창을 닫았거나 글을 쓰기 시작했으면 새 글 상자로 둔다
-        if ui.get_tool() != 1 || ui.get_text_page() != page as i32 || !ui.get_text_boxed() || !ui.get_text_current().is_empty() {
+        let shape = object.boxed.shape != 0;
+        let tool_ok = if shape { ui.get_tool() == 6 && ui.get_obj_shape() != 0 } else { ui.get_tool() == 1 && ui.get_obj_shape() == 0 && ui.get_text_current().is_empty() };
+        if !tool_ok || ui.get_text_page() != page as i32 || !ui.get_text_boxed() || self.st.borrow().text_object.is_some() {
             return;
         }
-        let catalog = self.font_catalog();
-        let family = if catalog.resolve(&object.family, object.bold).is_some() { object.family.clone() } else { fonts::DEFAULT_FAMILY.to_string() };
-        ui.set_text_font(family.into());
-        ui.set_text_bold(object.bold);
-        ui.set_text_pt((object.style.size * 10.0).round() / 10.0);
-        let c = object.style.color.map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8);
-        ui.set_text_color(slint::Color::from_rgb_u8(c[0], c[1], c[2]));
+        let rgb = |c: [f32; 3]| {
+            let c = c.map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8);
+            slint::Color::from_rgb_u8(c[0], c[1], c[2])
+        };
+        if !shape {
+            let catalog = self.font_catalog();
+            let family = if catalog.resolve(&object.family, object.bold).is_some() { object.family.clone() } else { fonts::DEFAULT_FAMILY.to_string() };
+            ui.set_text_font(family.into());
+            ui.set_text_bold(object.bold);
+            ui.set_text_pt((object.style.size * 10.0).round() / 10.0);
+            ui.set_text_color(rgb(object.style.color));
+        } else {
+            ui.set_obj_shape(object.boxed.shape as i32);
+            ui.set_shape_kind(object.boxed.shape as i32);
+        }
+        let b = &object.boxed;
+        ui.set_line_on(b.line.is_some());
+        if let Some(c) = b.line {
+            ui.set_line_color(rgb(c));
+        }
+        ui.set_line_pt(b.line_width);
+        ui.set_fill_on(b.fill.is_some());
+        if let Some(c) = b.fill {
+            ui.set_fill_color(rgb(c));
+        }
+        ui.set_fill_alpha(b.fill_opacity);
         ui.set_text_x(object.rect[0] * zoom);
         ui.set_text_y(object.rect[1] * zoom);
         ui.set_text_w((object.rect[2] - object.rect[0]) * zoom);
@@ -1082,6 +1122,7 @@ impl App {
             style: object.style,
             family: object.family,
             bold: object.bold,
+            boxed: Default::default(), // 빼기만 한다(빈 글 상자)
             replace: Some(object.index),
             join_undo: false,
         });
@@ -2130,6 +2171,7 @@ fn main() -> Result<(), slint::PlatformError> {
     });
     ui.on_text_pick(|page, x, y| with_app(|app| app.pick_text(page.max(0) as usize, x, y)));
     ui.on_text_cancelled(|| with_app(|app| app.cancel_text()));
+    ui.on_text_deleted(|| with_app(|app| app.delete_text_object()));
     ui.on_need_fonts(|| with_app(|app| drop(app.font_catalog())));
     ui.on_page_rotate(|page, delta| with_app(|app| app.rotate_page(page.max(0) as usize, delta)));
     ui.on_page_move(|page, where_| with_app(|app| app.move_page_by(page.max(0) as usize, where_)));
@@ -2155,6 +2197,7 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_merge_run(|| with_app(|app| app.merge_from_ui()));
     ui.on_settings_changed(|| with_app(|app| app.save_settings()));
     ui.set_app_version(updater::VERSION.into());
+    ui.set_whats_new(updater::recent_notes(3).into());
     ui.on_check_update(|| with_app(|app| app.check_updates(true)));
     ui.on_update_start(|| with_app(|app| app.start_update()));
     ui.on_save_unlocked(|| with_app(|app| app.save_unlocked_from_ui()));

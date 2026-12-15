@@ -36,7 +36,7 @@ pub enum EditOp {
     /// - rect의 높이는 최소 높이(글이 더 길면 늘어난다)
     /// - replace가 있으면 그 글 상자(TextObject.index)를 먼저 뺀다. text가 비어 있으면 빼기만 한다
     /// - join_undo면 바로 앞의 편집과 한 번에 실행 취소된다(고치려고 뺀 것과 다시 넣은 것)
-    TextBox { page: usize, rect: [f32; 4], text: String, style: TextStyle, family: String, bold: bool, replace: Option<usize>, join_undo: bool },
+    TextBox { page: usize, rect: [f32; 4], text: String, style: TextStyle, family: String, bold: bool, boxed: BoxStyle, replace: Option<usize>, join_undo: bool },
 }
 
 /// 이 앱이 넣은 글 상자 하나. 쪽의 내용 스트림 하나가 글 상자 하나이고, 스트림 첫 줄의 주석에 값을 적어 둔다.
@@ -50,7 +50,42 @@ pub struct TextObject {
     pub style: TextStyle,
     pub family: String,
     pub bold: bool,
+    pub boxed: BoxStyle,
 }
+
+/// 글 상자의 테두리·채우기, 또는 도형. shape가 0이면 글 상자(테두리는 글 둘레에 pad()만큼 띄워 그린다),
+/// 1이면 사각형, 2면 타원(rect 그대로, 글 없음). 색은 0~1 RGB.
+#[derive(Clone, Debug, PartialEq)]
+pub struct BoxStyle {
+    pub shape: u8,
+    pub line: Option<[f32; 3]>,
+    pub line_width: f32,
+    pub fill: Option<[f32; 3]>,
+    pub fill_opacity: f32,
+}
+
+impl Default for BoxStyle {
+    fn default() -> Self {
+        Self { shape: 0, line: None, line_width: 1.0, fill: None, fill_opacity: 1.0 }
+    }
+}
+
+impl BoxStyle {
+    pub fn framed(&self) -> bool {
+        self.line.is_some() || self.fill.is_some()
+    }
+    /// 글 상자 테두리가 글에서 떨어진 거리(pt)
+    pub fn pad(&self) -> f32 {
+        if self.shape == 0 && self.framed() {
+            BOX_PAD + if self.line.is_some() { self.line_width / 2.0 } else { 0.0 }
+        } else {
+            0.0
+        }
+    }
+}
+
+/// 테두리·채우기가 있는 글 상자에서 글과 테두리 사이 여백(pt)
+pub const BOX_PAD: f32 = 4.0;
 
 const TEXT_MARK: &[u8] = b"%BossPDFText ";
 /// 글 상자의 줄 간격(글자 크기에 대한 비율)
@@ -109,7 +144,7 @@ pub enum Req {
     /// 영역 안의 기존 텍스트와 서식을 알려 달라 (텍스트 수정 도구)
     TextAt { doc_id: u64, page: usize, rect: [f32; 4] },
     /// 그 자리(pt)에 이 앱이 넣은 글 상자가 있는지 (글자 도구로 눌렀을 때)
-    TextObjectAt { doc_id: u64, page: usize, x: f32, y: f32 },
+    TextObjectAt { doc_id: u64, page: usize, x: f32, y: f32, shapes: bool },
     Undo { doc_id: u64 },
     /// path가 None이면 열어 둔 파일에 덮어쓴다. remove_password면 암호를 풀어서 저장한다
     Save { doc_id: u64, path: Option<String>, remove_password: bool },
@@ -271,11 +306,14 @@ impl<F: Fn(Evt)> Worker<F> {
                     (self.emit)(Evt::TextFound { doc_id, page, rect, info });
                 }
             }
-            Req::TextObjectAt { doc_id, page, x, y } => {
+            Req::TextObjectAt { doc_id, page, x, y, shapes } => {
                 if doc_id == self.doc_id {
                     let object = self.doc.as_ref().and_then(|doc| {
-                        // 겹쳐 있으면 위에 그려진(나중에 넣은) 것
-                        text_objects(doc, page).into_iter().rev().find(|o| x >= o.rect[0] - 2.0 && x <= o.rect[2] + 2.0 && y >= o.rect[1] - 2.0 && y <= o.rect[3] + 2.0)
+                        // 겹쳐 있으면 위에 그려진(나중에 넣은) 것. 글자 도구는 글 상자만, 도형 도구는 도형만 찾는다.
+                        text_objects(doc, page).into_iter().rev().find(|o| {
+                            let m = 2.0 + o.boxed.pad();
+                            (o.boxed.shape != 0) == shapes && x >= o.rect[0] - m && x <= o.rect[2] + m && y >= o.rect[1] - m && y <= o.rect[3] + m
+                        })
                     });
                     (self.emit)(Evt::TextObjectFound { doc_id, page, object });
                 }
@@ -813,7 +851,7 @@ fn render(doc: &Document, index: usize, scale: f32) -> Option<PixelBuf> {
 
 /// 글 상자를 넣는다(replace가 있으면 그 글 상자를 먼저 뺀다). 넣은 내용 스트림 첫 줄에 값을 적어 두어 나중에 다시 고칠 수 있다.
 fn draw_textbox(doc: &mut PdfDocument, page: &mut mupdf::pdf::PdfPage, op: &EditOp, font: Option<&(String, Vec<u8>)>) -> Result<(), mupdf::Error> {
-    let EditOp::TextBox { rect, text, style, family, bold, replace, .. } = op else { return Ok(()) };
+    let EditOp::TextBox { rect, text, style, family, bold, boxed, replace, .. } = op else { return Ok(()) };
     if let Some(index) = replace {
         let mut contents = page_contents(page)?.ok_or_else(|| mupdf::Error::InvalidArgument("글 상자를 찾지 못했습니다".into()))?;
         let mine = contents.get_array(*index as i32)?.map(|o| o.read_stream()).transpose()?.is_some_and(|b| b.starts_with(TEXT_MARK));
@@ -822,34 +860,63 @@ fn draw_textbox(doc: &mut PdfDocument, page: &mut mupdf::pdf::PdfPage, op: &Edit
         }
         contents.array_delete(*index as i32)?;
     }
-    let Some((alias, data)) = font.filter(|_| !text.is_empty()) else { return Ok(()) };
-    // 높이는 넉넉히 주고(글이 길면 늘어나게), 실제로 쓴 높이를 돌려받는다
-    const TALL: f32 = 20000.0;
-    let width = (rect[2] - rect[0]).max(style.size);
+    let mut boxed = boxed.clone();
+    if boxed.shape != 0 && !boxed.framed() {
+        boxed.line = Some([0.0, 0.0, 0.0]); // 선도 채우기도 없는 도형은 보이지 않으므로 검은 선으로 그린다
+    }
     let mut shape = Shape::new(page)?;
-    let unused = shape.insert_textbox(
-        Rect::new(rect[0], rect[1], rect[0] + width, rect[1] + TALL),
-        text,
-        &TextboxOptions {
-            fontsize: style.size,
-            lineheight: TEXTBOX_LINE,
-            fontname: alias.clone(),
-            fontfile: Some(data.as_slice()),
-            fill: Some(PdfColor::rgb(style.color[0], style.color[1], style.color[2])),
-            simple: false,
+    let drawn = if boxed.shape != 0 {
+        *rect
+    } else {
+        // 빈 글이면 빼기만 한다
+        let Some((alias, data)) = font.filter(|_| !text.is_empty()) else { return Ok(()) };
+        // 높이는 넉넉히 주고(글이 길면 늘어나게), 실제로 쓴 높이를 돌려받는다
+        const TALL: f32 = 20000.0;
+        let width = (rect[2] - rect[0]).max(style.size);
+        let unused = shape.insert_textbox(
+            Rect::new(rect[0], rect[1], rect[0] + width, rect[1] + TALL),
+            text,
+            &TextboxOptions {
+                fontsize: style.size,
+                lineheight: TEXTBOX_LINE,
+                fontname: alias.clone(),
+                fontfile: Some(data.as_slice()),
+                fill: Some(PdfColor::rgb(style.color[0], style.color[1], style.color[2])),
+                simple: false,
+                ..Default::default()
+            },
+        )?;
+        if unused < 0.0 {
+            return Err(mupdf::Error::InvalidArgument("글이 너무 깁니다".into()));
+        }
+        [rect[0], rect[1], rect[0] + width, rect[1] + (TALL - unused).max(rect[3] - rect[1])]
+    };
+    // 테두리·채우기(글보다 먼저 그려지므로 글이 위에 보인다: Shape는 그림 다음에 글을 쓴다)
+    if boxed.framed() {
+        let pad = boxed.pad();
+        let frame = Rect::new(drawn[0] - pad, drawn[1] - pad, drawn[2] + pad, drawn[3] + pad);
+        if boxed.shape == 2 {
+            shape.draw_oval(frame)?;
+        } else {
+            shape.draw_rect(&frame)?;
+        }
+        let rgb = |c: [f32; 3]| PdfColor::rgb(c[0], c[1], c[2]);
+        shape.finish(&FinishOptions {
+            color: boxed.line.map(rgb),
+            fill: boxed.fill.map(rgb),
+            width: boxed.line_width,
+            fill_opacity: boxed.fill.filter(|_| boxed.fill_opacity < 1.0).map(|_| boxed.fill_opacity.clamp(0.0, 1.0)),
+            close_path: true,
             ..Default::default()
-        },
-    )?;
-    if unused < 0.0 {
-        return Err(mupdf::Error::InvalidArgument("글이 너무 깁니다".into()));
+        })?;
     }
     shape.commit(doc, true)?;
     drop(shape);
-    let height = (TALL - unused).max(rect[3] - rect[1]);
     let meta = serde_json::json!({
-        "rect": [rect[0], rect[1], rect[0] + width, rect[1] + height],
+        "rect": drawn,
         "text": text, "size": style.size, "color": style.color,
         "font": style.font_path, "index": style.font_index, "family": family, "bold": bold,
+        "shape": boxed.shape, "line": boxed.line, "lw": boxed.line_width, "fill": boxed.fill, "fa": boxed.fill_opacity,
     });
     // 방금 넣은 내용 스트림(맨 끝) 첫 줄에 값을 주석으로 적는다. 주석이라 그리는 데는 영향이 없다.
     let contents = page_contents(page)?.ok_or_else(|| mupdf::Error::InvalidArgument("글 상자를 넣지 못했습니다".into()))?;
@@ -914,6 +981,14 @@ fn parse_text_mark(hex: &[u8], index: usize) -> Option<TextObject> {
         },
         family: v.get("family").and_then(|f| f.as_str()).unwrap_or_default().to_string(),
         bold: v.get("bold").and_then(|b| b.as_bool()).unwrap_or(false),
+        // 2.0.3이 넣은 글 상자에는 아래 값이 없다(테두리·채우기 없는 글 상자)
+        boxed: BoxStyle {
+            shape: v.get("shape").and_then(|s| s.as_u64()).unwrap_or(0).min(2) as u8,
+            line: nums("line").filter(|c| c.len() == 3).map(|c| [c[0], c[1], c[2]]),
+            line_width: v.get("lw").and_then(|n| n.as_f64()).unwrap_or(1.0) as f32,
+            fill: nums("fill").filter(|c| c.len() == 3).map(|c| [c[0], c[1], c[2]]),
+            fill_opacity: v.get("fa").and_then(|n| n.as_f64()).unwrap_or(1.0) as f32,
+        },
     })
 }
 

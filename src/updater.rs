@@ -36,6 +36,46 @@ pub fn is_newer(latest: &str, current: &str) -> bool {
     a > b
 }
 
+const CHANGELOG: &str = include_str!("../CHANGELOG.md");
+
+/// 첫 화면용: 지금 버전까지의 최근 `count`개 버전 내역 (아직 안 낸 버전 칸은 건너뜀)
+pub fn recent_notes(count: usize) -> String {
+    recent_notes_from(CHANGELOG, VERSION, count)
+}
+
+fn recent_notes_from(changelog: &str, current: &str, count: usize) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut shown = 0;
+    let mut keep = false;
+    for line in changelog.lines() {
+        if let Some(head) = line.strip_prefix("## ") {
+            if shown == count {
+                break;
+            }
+            keep = !is_newer(head.split_whitespace().next().unwrap_or(""), current);
+            if keep {
+                shown += 1;
+                if !out.is_empty() {
+                    out.push(String::new());
+                }
+                out.push(format!("v{head}"));
+            }
+        } else if keep && line.starts_with("- ") {
+            out.push(line.replacen("- ", "• ", 1));
+        }
+    }
+    out.join("\n")
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn recent_notes_skips_unreleased() {
+        let log = "# t\n\n## 2.0.4 (x)\n- new\n\n## 2.0.3 (y)\n- a\n- b\n\n## 2.0.2 (z)\n- c\n\n## 2.0.1\n- d\n";
+        assert_eq!(super::recent_notes_from(log, "2.0.3", 2), "v2.0.3 (y)\n• a\n• b\n\nv2.0.2 (z)\n• c");
+    }
+}
+
 fn client() -> windows::core::Result<HttpClient> {
     let client = HttpClient::new()?;
     // GitHub API는 User-Agent가 없으면 거절한다
