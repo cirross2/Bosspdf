@@ -189,7 +189,110 @@ fn tick(run: &mut Run) {
                 run.settle_ticks = 0;
                 return;
             }
+            if std::env::var_os("BOSSPDF_TEXTBOX_TEST").is_some() {
+                app.set_zoom(None);
+                app.goto_page(0);
+                run.step = 60;
+                run.step_started = Instant::now();
+                run.settle_ticks = 0;
+                return;
+            }
             app.goto_page(pages / 2);
+        }
+        // ---- 글 상자 시험(BOSSPDF_TEXTBOX_TEST): 넣기 → 크기 바꾸기 → 다시 눌러 옮기고 고치기 → 저장 → Esc로 취소
+        60 => {
+            ui.set_tool(1);
+            if let Some(p) = page_point(&app, 0, 0.15, 0.55) {
+                mouse_drag(&app, &[p, p]);
+            }
+            run.report.push(format!("글 상자: 누르면 상자가 뜸 {} (글 상자 {})", ui.get_text_page() == 0, ui.get_text_boxed()));
+        }
+        61 => {
+            // 크기 손잡이(오른쪽 아래 모서리)를 끌어 폭을 줄인다
+            let (x, y, w, h) = (ui.get_text_x(), ui.get_text_y(), ui.get_text_w(), ui.get_text_h());
+            let line = ui.get_text_pt() * app.st.borrow().zoom * 1.2;
+            let (hx, hy) = (x - 8.0 + w + 16.0 - 4.0, y - 8.0 + h.max(line) + 16.0 - 4.0);
+            if let Some(origin) = page_point(&app, 0, 0.0, 0.0) {
+                let a = LogicalPosition::new(origin.x + hx, origin.y + hy);
+                let b = LogicalPosition::new(a.x - 90.0, a.y + 30.0);
+                mouse_drag(&app, &[a, LogicalPosition::new(a.x - 45.0, a.y + 15.0), b]);
+            }
+            run.report.push(format!("크기 바꾸기: 폭 {w:.0}→{:.0}, 최소 높이 {h:.0}→{:.0}", ui.get_text_w(), ui.get_text_h()));
+            let shot = snapshot(run, "tb1_box");
+            run.report.push(format!("화면: {shot}"));
+            type_text(&app, "글 상자 시험 한글과 English 섞인 긴 문장이 상자 폭에서 줄이 바뀝니다");
+        }
+        62 => {
+            let shot = snapshot(run, "tb2_added");
+            run.report.push(format!("넣은 뒤 화면: {shot}, 입력창 닫힘 {}", ui.get_text_page() == -1));
+            // 넣은 글 위를 다시 누른다 → 그 글 상자를 고치는 입력창
+            if let Some(p) = page_point(&app, 0, 0.16, 0.56) {
+                mouse_drag(&app, &[p, p]);
+            }
+        }
+        63 => {
+            run.report.push(format!(
+                "다시 누름: 내용 \"{}\", 위치 ({:.0}, {:.0}) 폭 {:.0}, 고치는 중 {:?}",
+                ui.get_text_initial(),
+                ui.get_text_x(),
+                ui.get_text_y(),
+                ui.get_text_w(),
+                app.st.borrow().text_object
+            ));
+            let shot = snapshot(run, "tb3_reopened");
+            run.report.push(format!("화면(원래 글은 빠지고 상자만): {shot}"));
+            run.report.push(format!("잰 글 높이 {:.0}px, 최소 높이 {:.0}px, 글자 {:.0}px", ui.get_text_measured(), ui.get_text_h(), ui.get_text_pt() * app.st.borrow().zoom));
+            // 옮기기 손잡이를 끌어 오른쪽 아래로 옮긴다
+            let (x, y) = (ui.get_text_x(), ui.get_text_y());
+            if let Some(origin) = page_point(&app, 0, 0.0, 0.0) {
+                let a = LogicalPosition::new(origin.x + x + 20.0, origin.y + y - 8.0 - 7.0);
+                mouse_drag(&app, &[a, LogicalPosition::new(a.x + 30.0, a.y + 40.0), LogicalPosition::new(a.x + 60.0, a.y + 80.0)]);
+            }
+            run.report.push(format!("옮기기: ({x:.0}, {y:.0}) → ({:.0}, {:.0})", ui.get_text_x(), ui.get_text_y()));
+            // 내용 끝에 덧붙여 넣는다
+            let window = ui.window();
+            let end: SharedString = Key::End.into();
+            let ctrl: SharedString = Key::Control.into();
+            window.dispatch_event(WindowEvent::KeyPressed { text: ctrl.clone() });
+            window.dispatch_event(WindowEvent::KeyPressed { text: end.clone() });
+            window.dispatch_event(WindowEvent::KeyReleased { text: end });
+            window.dispatch_event(WindowEvent::KeyReleased { text: ctrl });
+            type_text(&app, " (고침)");
+        }
+        64 => {
+            ui.set_tool(0);
+            let shot = snapshot(run, "tb4_edited");
+            run.report.push(format!("고친 뒤 화면: {shot}"));
+            app.save(Some(format!("{}/textbox.pdf", run.dir)));
+        }
+        65 => {
+            run.report.push(text_objects_in(&format!("{}/textbox.pdf", run.dir)));
+            // Esc 시험: 다시 눌러 고치는 입력창을 띄웠다가 Esc로 버리면 원래대로 남아야 한다
+            ui.set_tool(1);
+            let objects = mupdf::pdf::PdfDocument::open(&format!("{}/textbox.pdf", run.dir)).map(|d| crate::engine::text_objects(&d, 0)).unwrap_or_default();
+            let zoom = app.st.borrow().zoom;
+            if let (Some(o), Some(origin)) = (objects.first(), page_point(&app, 0, 0.0, 0.0)) {
+                let p = LogicalPosition::new(origin.x + (o.rect[0] + 6.0) * zoom, origin.y + (o.rect[1] + 6.0) * zoom);
+                mouse_drag(&app, &[p, p]);
+            }
+        }
+        66 => {
+            run.report.push(format!("Esc 시험: 다시 연 내용 \"{}\"", ui.get_text_initial()));
+            let window = ui.window();
+            let esc: SharedString = Key::Escape.into();
+            window.dispatch_event(WindowEvent::KeyPressed { text: esc.clone() });
+            window.dispatch_event(WindowEvent::KeyReleased { text: esc });
+        }
+        67 => {
+            ui.set_tool(0);
+            app.save(Some(format!("{}/textbox_esc.pdf", run.dir)));
+        }
+        68 => {
+            run.report.push(format!("Esc 뒤 저장본: {}", text_objects_in(&format!("{}/textbox_esc.pdf", run.dir))));
+            let shot = snapshot(run, "tb5_after_esc");
+            run.report.push(format!("화면: {shot}"));
+            finish(run);
+            return;
         }
         90 => {
             let shot = snapshot(run, "info_sheet");
@@ -575,6 +678,16 @@ fn tick(run: &mut Run) {
     run.step += 1;
     run.step_started = Instant::now();
     run.settle_ticks = 0;
+}
+
+/// 저장한 PDF 첫 쪽의 글 상자들과 쪽 글자(글 상자 글이 실제 글자로 들어갔는지)
+fn text_objects_in(path: &str) -> String {
+    let Ok(doc) = mupdf::pdf::PdfDocument::open(path) else { return format!("{path} 열기 실패") };
+    let objects = crate::engine::text_objects(&doc, 0);
+    let page_text = doc.load_page(0).and_then(|p| p.to_text_page(mupdf::text_page::TextPageFlags::empty())).and_then(|t| t.to_text()).unwrap_or_default();
+    let list: Vec<String> = objects.iter().map(|o| format!("\"{}\" [{:.0}, {:.0}, {:.0}, {:.0}] {}pt {} 굵게 {}", o.text, o.rect[0], o.rect[1], o.rect[2], o.rect[3], o.style.size, o.family, o.bold)).collect();
+    let found = objects.iter().all(|o| o.text.split_whitespace().all(|w| page_text.contains(w)));
+    format!("글 상자 {}개 {:?}, 쪽 글자에 모두 있음 {found}", objects.len(), list)
 }
 
 fn finish(run: &mut Run) {

@@ -20,7 +20,7 @@ use std::collections::VecDeque;
 use std::sync::mpsc::{self, Sender};
 use std::sync::Mutex;
 
-use engine::{EditOp, Evt, PageOp, PixelBuf, Req, TextInfo, TextStyle};
+use engine::{EditOp, Evt, PageOp, PixelBuf, Req, TextInfo, TextObject, TextStyle};
 use slint::{ComponentHandle, Image, Model, ModelRc, VecModel};
 
 slint::include_modules!();
@@ -152,6 +152,8 @@ struct State {
     search_quiet: bool,
     /// 수정하려고 드래그한 기존 텍스트의 위치 정보 (입력창이 떠 있는 동안)
     replace: Option<ReplaceCtx>,
+    /// 다시 고치려고 쪽에서 뺀 글 상자가 있는 쪽 (입력창이 떠 있는 동안). 넣으면 뺀 것과 한 번에 실행 취소되고, Esc면 되돌린다.
+    text_object: Option<usize>,
     /// 썸네일을 끌어서 옮기는 중: (옮기는 쪽, 끼워 넣을 자리 0..=쪽수)
     thumb_drag: Option<(usize, usize)>,
 }
@@ -994,10 +996,26 @@ impl App {
     }
 
     /// 입력창에서 Enter를 눌렀을 때. replacing이면 드래그했던 기존 텍스트를 덮고 그 자리에 쓴다.
-    /// (x, y)는 클릭한 위치(페이지 안 논리 픽셀)로, 새로 추가할 때만 쓴다.
-    pub fn commit_text(&self, page: usize, x: f32, y: f32, text: &str, replacing: bool) {
+    /// 아니면 (x, y, w, h) 글 상자(페이지 안 논리 픽셀)에 넣는다. h는 최소 높이.
+    pub fn commit_text(&self, page: usize, x: f32, y: f32, w: f32, h: f32, text: &str, replacing: bool) {
         let text = text.trim_end().to_string();
         let replace = self.st.borrow_mut().replace.take().filter(|r| replacing && r.page == page);
+        let reopened = self.st.borrow_mut().text_object.take();
+        if !replacing {
+            if text.trim().is_empty() {
+                return; // 고치던 글 상자를 비웠으면 이미 빠져 있다
+            }
+            let Some(style) = self.current_text_style() else {
+                self.toast("사용할 수 있는 글꼴을 찾지 못했습니다");
+                return;
+            };
+            let Some(ui) = self.ui() else { return };
+            let zoom = self.st.borrow().zoom.max(0.01);
+            let rect = [x / zoom, y / zoom, (x + w.max(4.0)) / zoom, (y + h.max(0.0)) / zoom];
+            let (family, bold) = (ui.get_text_font().to_string(), ui.get_text_bold());
+            self.send_edit(EditOp::TextBox { page, rect, text, style, family, bold, replace: None, join_undo: reopened == Some(page) });
+            return;
+        }
         if text.trim().is_empty() && replace.is_none() {
             return;
         }
@@ -1017,6 +1035,63 @@ impl App {
             None => EditOp::Text { page, x: x / zoom, y: y / zoom, baseline: false, text, style, lineheight: 1.2, cover: None },
         };
         self.send_edit(op);
+    }
+
+    /// 글자 도구로 쪽을 눌렀을 때: 그 자리에 넣어 두었던 글 상자가 있는지 엔진에 묻는다 → on_text_object_found
+    pub fn pick_text(&self, page: usize, x: f32, y: f32) {
+        let (doc_id, zoom) = {
+            let st = self.st.borrow();
+            (st.doc_id, st.zoom.max(0.01))
+        };
+        let _ = self.tx.send(Req::TextObjectAt { doc_id, page, x: x / zoom, y: y / zoom });
+    }
+
+    /// 누른 자리에 글 상자가 있으면: 입력창을 그 글 상자 자리·크기·서식·내용으로 바꾸고, 쪽에서는 그 글 상자를 뺀다(넣을 때 다시 그린다)
+    fn on_text_object_found(&self, doc_id: u64, page: usize, object: Option<TextObject>) {
+        let Some(ui) = self.ui() else { return };
+        let Some(object) = object else { return };
+        let zoom = {
+            let st = self.st.borrow();
+            if doc_id != st.doc_id {
+                return;
+            }
+            st.zoom.max(0.01)
+        };
+        // 그새 입력창을 닫았거나 글을 쓰기 시작했으면 새 글 상자로 둔다
+        if ui.get_tool() != 1 || ui.get_text_page() != page as i32 || !ui.get_text_boxed() || !ui.get_text_current().is_empty() {
+            return;
+        }
+        let catalog = self.font_catalog();
+        let family = if catalog.resolve(&object.family, object.bold).is_some() { object.family.clone() } else { fonts::DEFAULT_FAMILY.to_string() };
+        ui.set_text_font(family.into());
+        ui.set_text_bold(object.bold);
+        ui.set_text_pt((object.style.size * 10.0).round() / 10.0);
+        let c = object.style.color.map(|v| (v * 255.0).round().clamp(0.0, 255.0) as u8);
+        ui.set_text_color(slint::Color::from_rgb_u8(c[0], c[1], c[2]));
+        ui.set_text_x(object.rect[0] * zoom);
+        ui.set_text_y(object.rect[1] * zoom);
+        ui.set_text_w((object.rect[2] - object.rect[0]) * zoom);
+        ui.set_text_h((object.rect[3] - object.rect[1]) * zoom);
+        ui.set_text_current(object.text.clone().into());
+        ui.set_text_initial(object.text.clone().into());
+        self.st.borrow_mut().text_object = Some(page);
+        self.send_edit(EditOp::TextBox {
+            page,
+            rect: object.rect,
+            text: String::new(),
+            style: object.style,
+            family: object.family,
+            bold: object.bold,
+            replace: Some(object.index),
+            join_undo: false,
+        });
+    }
+
+    /// 글 상자 입력을 Esc로 버렸을 때: 고치려고 뺀 글 상자가 있으면 되돌린다
+    pub fn cancel_text(&self) {
+        if self.st.borrow_mut().text_object.take().is_some() {
+            self.undo();
+        }
     }
 
     /// 드래그한 영역의 기존 텍스트를 읽어 왔을 때: 입력창에 채우고 서식 막대를 기존 서식에 맞춘다
@@ -1293,6 +1368,7 @@ impl App {
             st.last_want.clear();
             st.last_want_scale = -1.0;
             st.replace = None;
+            st.text_object = None;
             st.thumb_drag = None;
             st.pen = None;
             st.pen_clear_on_render = None;
@@ -1858,6 +1934,7 @@ fn drain_events() {
             }
             Evt::EditFailed { doc_id, message } => app.on_edit_failed(doc_id, message),
             Evt::TextFound { doc_id, page, rect, info } => app.on_text_found(doc_id, page, rect, info),
+            Evt::TextObjectFound { doc_id, page, object } => app.on_text_object_found(doc_id, page, object),
             Evt::Saved { doc_id, path, error, encrypted } => {
                 if error.is_none() {
                     if let Some(ui) = app.ui() {
@@ -2048,9 +2125,11 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_pen_start(|page, x, y| with_app(|app| app.pen_start(page.max(0) as usize, x, y)));
     ui.on_pen_move(|x, y| with_app(|app| app.pen_move(x, y)));
     ui.on_pen_end(|| with_app(|app| app.pen_end()));
-    ui.on_text_accepted(|page, x, y, text, replacing| {
-        with_app(|app| app.commit_text(page.max(0) as usize, x, y, text.as_str(), replacing))
+    ui.on_text_accepted(|page, x, y, w, h, text, replacing| {
+        with_app(|app| app.commit_text(page.max(0) as usize, x, y, w, h, text.as_str(), replacing))
     });
+    ui.on_text_pick(|page, x, y| with_app(|app| app.pick_text(page.max(0) as usize, x, y)));
+    ui.on_text_cancelled(|| with_app(|app| app.cancel_text()));
     ui.on_need_fonts(|| with_app(|app| drop(app.font_catalog())));
     ui.on_page_rotate(|page, delta| with_app(|app| app.rotate_page(page.max(0) as usize, delta)));
     ui.on_page_move(|page, where_| with_app(|app| app.move_page_by(page.max(0) as usize, where_)));

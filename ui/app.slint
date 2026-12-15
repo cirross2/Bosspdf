@@ -260,6 +260,12 @@ export component AppWindow inherits Window {
     in-out property <string> text-initial: "";
     // true면 입력한 내용이 기존 텍스트를 대체한다
     in-out property <bool> text-replacing: false;
+    // true면 글 상자(텍스트 추가 도구): text-x·y·w·h가 상자 자리와 크기, 손잡이로 옮기고 모서리로 크기를 바꾼다
+    in-out property <bool> text-boxed: false;
+    // 입력창의 지금 내용 (다른 곳을 눌러 넣을 때 쓴다)
+    in-out property <string> text-current: "";
+    // 시험용: 글 상자 안 글의 잰 높이
+    out property <length> text-measured: 0px;
     // 텍스트 서식
     in-out property <string> text-font: "맑은 고딕";
     in-out property <float> text-pt: 14;
@@ -288,7 +294,11 @@ export component AppWindow inherits Window {
     callback pen-start(page: int, x: length, y: length);
     callback pen-move(x: length, y: length);
     callback pen-end();
-    callback text-accepted(page: int, x: length, y: length, text: string, replacing: bool);
+    callback text-accepted(page: int, x: length, y: length, w: length, h: length, text: string, replacing: bool);
+    // 글자 도구로 누른 자리에 넣어 두었던 글 상자가 있는지 Rust가 찾는다(있으면 그 글 상자를 고치는 입력창으로 바꾼다)
+    callback text-pick(page: int, x: length, y: length);
+    // 글 상자 입력을 Esc로 버렸다
+    callback text-cancelled();
     callback need-fonts();
     // 내보내기 창
     in-out property <bool> export-open: false;
@@ -387,7 +397,10 @@ export component AppWindow inherits Window {
         root.settings-changed();
     }
     changed tool => {
-        root.close-editor();
+        // 바뀐 도구의 입력창이면 그대로 둔다(이 알림은 늦게 오므로 바꾼 직후 새로 띄운 입력창일 수 있다)
+        if (root.text-page >= 0 && (root.text-boxed ? root.tool != 1 : root.tool != 5)) {
+            root.accept-editor();
+        }
         root.font-list-open = false;
         if (root.text-tool) {
             root.need-fonts();
@@ -422,9 +435,19 @@ export component AppWindow inherits Window {
     function close-editor() {
         root.text-page = -1;
         root.text-replacing = false;
+        root.text-boxed = false;
         root.text-initial = "";
+        root.text-current = "";
         root.text-w = 0px;
         root.text-h = 0px;
+    }
+
+    // 떠 있는 글 상자의 내용을 넣고 닫는다 (다른 곳을 누르거나 도구를 바꿀 때)
+    function accept-editor() {
+        if (root.text-page >= 0 && root.text-boxed) {
+            root.text-accepted(root.text-page, root.text-x, root.text-y, root.text-w, root.text-h, root.text-current, false);
+        }
+        root.close-editor();
     }
 
     function pick-tool(t: int) {
@@ -1150,10 +1173,14 @@ export component AppWindow inherits Window {
                                         if (root.tool == 4) {
                                             root.pen-end();
                                         } else if (root.tool == 1) {
-                                            root.close-editor();
+                                            root.accept-editor();
                                             root.text-x = self.mouse-x;
                                             root.text-y = self.mouse-y;
+                                            root.text-w = max(60px, min(240px, p.w - self.mouse-x - 4px));
+                                            root.text-h = root.text-size * 1.2;
+                                            root.text-boxed = true;
                                             root.text-page = p.index;
+                                            root.text-pick(p.index, self.mouse-x, self.mouse-y);
                                         } else if (root.tool == 2 || root.tool == 3 || root.tool == 5) {
                                             root.edit-rect(p.index, self.pressed-x, self.pressed-y, self.mouse-x, self.mouse-y);
                                         }
@@ -1192,28 +1219,50 @@ export component AppWindow inherits Window {
                         }
 
                         // 텍스트 입력창 (추가·수정 공용). Enter 적용, Shift+Enter 줄바꿈, Esc 취소
+                        // 글 상자(추가)는 상자 폭에서 줄이 바뀌고, 위 손잡이로 옮기고 오른쪽 아래 모서리로 크기를 바꾼다
                         if root.text-page == p.index: Rectangle {
-                            x: max(0px, min(root.text-x - 8px, parent.width - self.width));
+                            // 글 상자 안의 글 높이(줄 바꿈 포함)를 재서 상자를 늘린다
+                            measure := Text {
+                                visible: false;
+                                width: root.text-w;
+                                text: root.text-current;
+                                font-size: root.text-size;
+                                font-family: root.text-font;
+                                wrap: word-wrap;
+                            }
+                            property <length> measured: measure.preferred-height;
+                            changed measured => {
+                                root.text-measured = self.measured;
+                            }
+                            x: root.text-boxed ? root.text-x - 8px : max(0px, min(root.text-x - 8px, parent.width - self.width));
                             y: root.text-y - 8px;
-                            width: min(parent.width, max(280px, root.text-w + 40px));
-                            height: max(root.text-size * 1.5 + 22px, root.text-h + 26px) + 22px;
+                            width: root.text-boxed ? root.text-w + 16px : min(parent.width, max(280px, root.text-w + 40px));
+                            height: root.text-boxed
+                                ? max(root.text-h, measure.preferred-height, root.text-size * 1.2) + 16px + 22px
+                                : max(root.text-size * 1.5 + 22px, root.text-h + 26px) + 22px;
 
                             editor := TextEdit {
                                 width: 100%;
                                 height: parent.height - 22px;
                                 font-size: root.text-size;
                                 font-family: root.text-font;
-                                wrap: no-wrap;
+                                wrap: root.text-boxed ? word-wrap : no-wrap;
                                 text: root.text-initial;
                                 placeholder-text: "텍스트 입력";
+                                edited(t) => {
+                                    root.text-current = t;
+                                }
                                 key-pressed(event) => {
                                     if (event.text == Key.Return && !event.modifiers.shift) {
-                                        root.text-accepted(p.index, root.text-x, root.text-y, self.text, root.text-replacing);
+                                        root.text-accepted(p.index, root.text-x, root.text-y, root.text-w, root.text-h, self.text, root.text-replacing);
                                         root.close-editor();
                                         keys.focus();
                                         return accept;
                                     }
                                     if (event.text == Key.Escape) {
+                                        if (root.text-boxed) {
+                                            root.text-cancelled();
+                                        }
                                         root.close-editor();
                                         keys.focus();
                                         return accept;
@@ -1226,6 +1275,52 @@ export component AppWindow inherits Window {
                                 }
                             }
 
+                            // 옮기기 손잡이
+                            if root.text-boxed: Rectangle {
+                                x: 8px;
+                                y: -14px;
+                                width: 40px;
+                                height: 14px;
+                                border-radius: 5px;
+                                background: Theme.accent;
+                                Rectangle {
+                                    width: 16px;
+                                    height: 4px;
+                                    border-width: 1px;
+                                    border-color: white;
+                                }
+                                TouchArea {
+                                    mouse-cursor: MouseCursor.move;
+                                    moved => {
+                                        if (self.pressed) {
+                                            root.text-x = max(0px, min(p.w - 20px, root.text-x + self.mouse-x - self.pressed-x));
+                                            root.text-y = max(0px, min(p.h - 10px, root.text-y + self.mouse-y - self.pressed-y));
+                                        }
+                                    }
+                                }
+                            }
+
+                            // 크기 손잡이
+                            if root.text-boxed: Rectangle {
+                                x: parent.width - 10px;
+                                y: parent.height - 22px - 10px;
+                                width: 12px;
+                                height: 12px;
+                                border-radius: 3px;
+                                background: white;
+                                border-width: 1.5px;
+                                border-color: Theme.accent;
+                                TouchArea {
+                                    mouse-cursor: MouseCursor.nwse-resize;
+                                    moved => {
+                                        if (self.pressed) {
+                                            root.text-w = max(root.text-size * 1.5, min(p.w - root.text-x, root.text-w + self.mouse-x - self.pressed-x));
+                                            root.text-h = max(root.text-size * 1.2, root.text-h + self.mouse-y - self.pressed-y);
+                                        }
+                                    }
+                                }
+                            }
+
                             Rectangle {
                                 y: parent.height - 20px;
                                 height: 18px;
@@ -1234,7 +1329,7 @@ export component AppWindow inherits Window {
                                 border-radius: 9px;
                                 background: #1D1D1FCC;
                                 hint := Text {
-                                    text: "Enter 적용 · Shift+Enter 줄바꿈 · Esc 취소";
+                                    text: root.text-boxed ? "Enter 적용 · Shift+Enter 줄바꿈 · Esc 취소 · 위 손잡이로 옮기기 · 모서리로 크기" : "Enter 적용 · Shift+Enter 줄바꿈 · Esc 취소";
                                     color: white;
                                     font-size: 10px;
                                 }

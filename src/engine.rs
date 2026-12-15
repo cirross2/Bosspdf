@@ -7,7 +7,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use std::time::{Duration, Instant};
 
 use mupdf::pdf::{Encryption, PdfDocument, PdfWriteOptions};
-use mupdf::shape::{FinishOptions, PdfColor, Shape, TextOptions};
+use mupdf::shape::{FinishOptions, PdfColor, Shape, TextOptions, TextboxOptions};
 use mupdf::text_page::{TextCharFlags, TextPageFlags};
 use mupdf::{Colorspace, Document, Matrix, Point, Rect};
 use slint::{Rgb8Pixel, SharedPixelBuffer};
@@ -32,7 +32,29 @@ pub enum EditOp {
     /// - cover가 있으면 그 영역을 먼저 흰색으로 덮는다 (기존 텍스트 수정)
     /// - text가 비어 있고 cover만 있으면 지우기만 한다
     Text { page: usize, x: f32, y: f32, baseline: bool, text: String, style: TextStyle, lineheight: f32, cover: Option<[f32; 4]> },
+    /// 글 상자: rect 폭에서 줄을 바꿔 넣고, 나중에 다시 옮기고 고칠 수 있게 표시를 남긴다(TextObject).
+    /// - rect의 높이는 최소 높이(글이 더 길면 늘어난다)
+    /// - replace가 있으면 그 글 상자(TextObject.index)를 먼저 뺀다. text가 비어 있으면 빼기만 한다
+    /// - join_undo면 바로 앞의 편집과 한 번에 실행 취소된다(고치려고 뺀 것과 다시 넣은 것)
+    TextBox { page: usize, rect: [f32; 4], text: String, style: TextStyle, family: String, bold: bool, replace: Option<usize>, join_undo: bool },
 }
+
+/// 이 앱이 넣은 글 상자 하나. 쪽의 내용 스트림 하나가 글 상자 하나이고, 스트림 첫 줄의 주석에 값을 적어 둔다.
+#[derive(Clone, Debug)]
+pub struct TextObject {
+    /// 쪽의 Contents 배열 안에서의 위치
+    pub index: usize,
+    /// 페이지 왼쪽 위 기준 pt [x0, y0, x1, y1] (실제로 그려진 높이)
+    pub rect: [f32; 4],
+    pub text: String,
+    pub style: TextStyle,
+    pub family: String,
+    pub bold: bool,
+}
+
+const TEXT_MARK: &[u8] = b"%BossPDFText ";
+/// 글 상자의 줄 간격(글자 크기에 대한 비율)
+pub const TEXTBOX_LINE: f32 = 1.2;
 
 /// 페이지 구조를 바꾸는 편집
 pub enum PageOp {
@@ -71,7 +93,7 @@ pub struct TextInfo {
 impl EditOp {
     fn page(&self) -> usize {
         match self {
-            EditOp::Highlight { page, .. } | EditOp::Whiteout { page, .. } | EditOp::Ink { page, .. } | EditOp::Text { page, .. } => *page,
+            EditOp::Highlight { page, .. } | EditOp::Whiteout { page, .. } | EditOp::Ink { page, .. } | EditOp::Text { page, .. } | EditOp::TextBox { page, .. } => *page,
         }
     }
 }
@@ -86,6 +108,8 @@ pub enum Req {
     Pages { doc_id: u64, op: PageOp },
     /// 영역 안의 기존 텍스트와 서식을 알려 달라 (텍스트 수정 도구)
     TextAt { doc_id: u64, page: usize, rect: [f32; 4] },
+    /// 그 자리(pt)에 이 앱이 넣은 글 상자가 있는지 (글자 도구로 눌렀을 때)
+    TextObjectAt { doc_id: u64, page: usize, x: f32, y: f32 },
     Undo { doc_id: u64 },
     /// path가 None이면 열어 둔 파일에 덮어쓴다. remove_password면 암호를 풀어서 저장한다
     Save { doc_id: u64, path: Option<String>, remove_password: bool },
@@ -114,6 +138,7 @@ pub enum Evt {
     Restructured { doc_id: u64, sizes: Vec<(f32, f32)>, focus: Option<usize>, can_undo: bool, dirty: bool },
     EditFailed { doc_id: u64, message: String },
     TextFound { doc_id: u64, page: usize, rect: [f32; 4], info: TextInfo },
+    TextObjectFound { doc_id: u64, page: usize, object: Option<TextObject> },
     Saved { doc_id: u64, path: String, error: Option<String>, encrypted: bool },
     /// 오래 걸리는 작업의 진행 상황 (알림으로 보여 줄 문장)
     Progress { message: String },
@@ -244,6 +269,15 @@ impl<F: Fn(Evt)> Worker<F> {
                     let origin = self.origins.get(page).copied().unwrap_or((0.0, 0.0));
                     let info = self.doc.as_ref().map(|doc| text_in_rect(doc, page, rect, origin)).unwrap_or_default();
                     (self.emit)(Evt::TextFound { doc_id, page, rect, info });
+                }
+            }
+            Req::TextObjectAt { doc_id, page, x, y } => {
+                if doc_id == self.doc_id {
+                    let object = self.doc.as_ref().and_then(|doc| {
+                        // 겹쳐 있으면 위에 그려진(나중에 넣은) 것
+                        text_objects(doc, page).into_iter().rev().find(|o| x >= o.rect[0] - 2.0 && x <= o.rect[2] + 2.0 && y >= o.rect[1] - 2.0 && y <= o.rect[3] + 2.0)
+                    });
+                    (self.emit)(Evt::TextObjectFound { doc_id, page, object });
                 }
             }
             Req::Undo { doc_id } => {
@@ -444,7 +478,7 @@ impl<F: Fn(Evt)> Worker<F> {
     fn apply_edit(&mut self, op: EditOp) -> Result<(), String> {
         // 텍스트에 쓸 글꼴 파일은 처음 필요할 때 한 번만 읽는다
         let mut font_key = None;
-        if let EditOp::Text { style, text, .. } = &op {
+        if let EditOp::Text { style, text, .. } | EditOp::TextBox { style, text, .. } = &op {
             if !text.is_empty() {
                 let key = (style.font_path.clone(), style.font_index);
                 if !self.fonts.contains_key(&key) {
@@ -463,8 +497,12 @@ impl<F: Fn(Evt)> Worker<F> {
         doc.write_to(&mut snapshot).map_err(|e| format!("실행 취소 지점을 만들 수 없습니다: {e}"))?;
 
         let font = font_key.as_ref().and_then(|key| self.fonts.get(key));
+        let join_undo = matches!(op, EditOp::TextBox { join_undo: true, .. }) && !self.undo.is_empty();
         let drawn = (|| -> Result<(), mupdf::Error> {
             let mut page = doc.load_pdf_page(op.page() as i32)?;
+            if let EditOp::TextBox { .. } = &op {
+                return draw_textbox(doc, &mut page, &op, font);
+            }
             let mut shape = Shape::new(&mut page)?;
             match &op {
                 EditOp::Highlight { rect, .. } => {
@@ -494,6 +532,7 @@ impl<F: Fn(Evt)> Worker<F> {
                         ..Default::default()
                     })?;
                 }
+                EditOp::TextBox { .. } => {}
                 EditOp::Text { x, y, baseline, text, style, lineheight, cover, .. } => {
                     if let Some(rect) = cover {
                         shape.draw_rect(&Rect::new(rect[0], rect[1], rect[2], rect[3]))?.finish(&FinishOptions {
@@ -529,6 +568,9 @@ impl<F: Fn(Evt)> Worker<F> {
             Ok(()) => {
                 if font_key.is_some() {
                     self.text_added = true;
+                }
+                if join_undo {
+                    return Ok(()); // 앞의 편집(고치려고 뺀 것)의 실행 취소 지점을 같이 쓴다
                 }
                 self.undo.push(snapshot);
                 if self.undo.len() > UNDO_MAX {
@@ -767,6 +809,112 @@ fn render(doc: &Document, index: usize, scale: f32) -> Option<PixelBuf> {
         }
     }
     Some(buf)
+}
+
+/// 글 상자를 넣는다(replace가 있으면 그 글 상자를 먼저 뺀다). 넣은 내용 스트림 첫 줄에 값을 적어 두어 나중에 다시 고칠 수 있다.
+fn draw_textbox(doc: &mut PdfDocument, page: &mut mupdf::pdf::PdfPage, op: &EditOp, font: Option<&(String, Vec<u8>)>) -> Result<(), mupdf::Error> {
+    let EditOp::TextBox { rect, text, style, family, bold, replace, .. } = op else { return Ok(()) };
+    if let Some(index) = replace {
+        let mut contents = page_contents(page)?.ok_or_else(|| mupdf::Error::InvalidArgument("글 상자를 찾지 못했습니다".into()))?;
+        let mine = contents.get_array(*index as i32)?.map(|o| o.read_stream()).transpose()?.is_some_and(|b| b.starts_with(TEXT_MARK));
+        if !mine {
+            return Err(mupdf::Error::InvalidArgument("고치려던 글 상자가 바뀌었습니다. 다시 눌러 주세요".into()));
+        }
+        contents.array_delete(*index as i32)?;
+    }
+    let Some((alias, data)) = font.filter(|_| !text.is_empty()) else { return Ok(()) };
+    // 높이는 넉넉히 주고(글이 길면 늘어나게), 실제로 쓴 높이를 돌려받는다
+    const TALL: f32 = 20000.0;
+    let width = (rect[2] - rect[0]).max(style.size);
+    let mut shape = Shape::new(page)?;
+    let unused = shape.insert_textbox(
+        Rect::new(rect[0], rect[1], rect[0] + width, rect[1] + TALL),
+        text,
+        &TextboxOptions {
+            fontsize: style.size,
+            lineheight: TEXTBOX_LINE,
+            fontname: alias.clone(),
+            fontfile: Some(data.as_slice()),
+            fill: Some(PdfColor::rgb(style.color[0], style.color[1], style.color[2])),
+            simple: false,
+            ..Default::default()
+        },
+    )?;
+    if unused < 0.0 {
+        return Err(mupdf::Error::InvalidArgument("글이 너무 깁니다".into()));
+    }
+    shape.commit(doc, true)?;
+    drop(shape);
+    let height = (TALL - unused).max(rect[3] - rect[1]);
+    let meta = serde_json::json!({
+        "rect": [rect[0], rect[1], rect[0] + width, rect[1] + height],
+        "text": text, "size": style.size, "color": style.color,
+        "font": style.font_path, "index": style.font_index, "family": family, "bold": bold,
+    });
+    // 방금 넣은 내용 스트림(맨 끝) 첫 줄에 값을 주석으로 적는다. 주석이라 그리는 데는 영향이 없다.
+    let contents = page_contents(page)?.ok_or_else(|| mupdf::Error::InvalidArgument("글 상자를 넣지 못했습니다".into()))?;
+    let count = contents.len()?;
+    let Some(mut last) = contents.get_array(count as i32 - 1)? else { return Ok(()) };
+    let hex: String = meta.to_string().bytes().map(|b| format!("{b:02x}")).collect();
+    let mut bytes = TEXT_MARK.to_vec();
+    bytes.extend_from_slice(hex.as_bytes());
+    bytes.push(b'\n');
+    bytes.extend_from_slice(&last.read_stream()?);
+    last.write_stream_buffer(&mupdf::Buffer::from_bytes(&bytes)?)?;
+    Ok(())
+}
+
+/// 쪽의 Contents 배열 (배열이 아니면 None)
+fn page_contents(page: &mupdf::pdf::PdfPage) -> Result<Option<mupdf::pdf::PdfObject>, mupdf::Error> {
+    let Some(contents) = page.object().get_dict("Contents")? else { return Ok(None) };
+    let contents = contents.resolve()?.unwrap_or(contents);
+    Ok(if contents.is_array()? { Some(contents) } else { None })
+}
+
+/// 쪽에 이 앱이 넣은 글 상자들 (넣은 순서)
+pub fn text_objects(doc: &PdfDocument, index: usize) -> Vec<TextObject> {
+    let found = (|| -> Result<Vec<TextObject>, mupdf::Error> {
+        let page = doc.load_pdf_page(index as i32)?;
+        let Some(contents) = page_contents(&page)? else { return Ok(Vec::new()) };
+        let mut out = Vec::new();
+        for i in 0..contents.len()? {
+            let Some(stream) = contents.get_array(i as i32)? else { continue };
+            let bytes = stream.read_stream()?;
+            if !bytes.starts_with(TEXT_MARK) {
+                continue;
+            }
+            let line = &bytes[TEXT_MARK.len()..bytes.iter().position(|&b| b == b'\n').unwrap_or(bytes.len())];
+            if let Some(object) = parse_text_mark(line, i as usize) {
+                out.push(object);
+            }
+        }
+        Ok(out)
+    })();
+    found.unwrap_or_default()
+}
+
+fn parse_text_mark(hex: &[u8], index: usize) -> Option<TextObject> {
+    let raw: Vec<u8> = hex.chunks(2).map(|c| std::str::from_utf8(c).ok().and_then(|s| u8::from_str_radix(s, 16).ok())).collect::<Option<_>>()?;
+    let v: serde_json::Value = serde_json::from_slice(&raw).ok()?;
+    let nums = |key: &str| -> Option<Vec<f32>> { v.get(key)?.as_array()?.iter().map(|n| n.as_f64().map(|n| n as f32)).collect() };
+    let rect = nums("rect")?;
+    let color = nums("color")?;
+    if rect.len() != 4 || color.len() != 3 {
+        return None;
+    }
+    Some(TextObject {
+        index,
+        rect: [rect[0], rect[1], rect[2], rect[3]],
+        text: v.get("text")?.as_str()?.to_string(),
+        style: TextStyle {
+            font_path: v.get("font")?.as_str()?.to_string(),
+            font_index: v.get("index")?.as_u64()? as u32,
+            size: v.get("size")?.as_f64()? as f32,
+            color: [color[0], color[1], color[2]],
+        },
+        family: v.get("family").and_then(|f| f.as_str()).unwrap_or_default().to_string(),
+        bold: v.get("bold").and_then(|b| b.as_bool()).unwrap_or(false),
+    })
 }
 
 /// 영역(페이지 왼쪽 위 기준 pt) 안에 중심이 들어 있는 글자들을 줄 단위로 모은다
