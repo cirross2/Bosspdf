@@ -21,12 +21,10 @@ const UNDO_MAX: usize = 10;
 
 /// 페이지 위에 직접 그리는 편집 (좌표는 페이지 왼쪽 위 기준 pt)
 pub enum EditOp {
-    /// 반투명 형광펜
-    Highlight { page: usize, rect: [f32; 4] },
     /// 흰색으로 덮어 가리기
     Whiteout { page: usize, rect: [f32; 4] },
-    /// 손글씨/서명
-    Ink { page: usize, points: Vec<(f32, f32)> },
+    /// 손글씨/서명, 형광펜(반투명 굵은 선). 색은 0~1 RGB, width는 pt
+    Ink { page: usize, points: Vec<(f32, f32)>, color: [f32; 3], width: f32, opacity: f32 },
     /// 텍스트 추가 또는 교체.
     /// - baseline이 false면 (x, y)는 첫 줄의 왼쪽 위, true면 첫 줄 글자 밑선의 시작점
     /// - cover가 있으면 그 영역을 먼저 흰색으로 덮는다 (기존 텍스트 수정)
@@ -128,7 +126,7 @@ pub struct TextInfo {
 impl EditOp {
     fn page(&self) -> usize {
         match self {
-            EditOp::Highlight { page, .. } | EditOp::Whiteout { page, .. } | EditOp::Ink { page, .. } | EditOp::Text { page, .. } | EditOp::TextBox { page, .. } => *page,
+            EditOp::Whiteout { page, .. } | EditOp::Ink { page, .. } | EditOp::Text { page, .. } | EditOp::TextBox { page, .. } => *page,
         }
     }
 }
@@ -543,14 +541,6 @@ impl<F: Fn(Evt)> Worker<F> {
             }
             let mut shape = Shape::new(&mut page)?;
             match &op {
-                EditOp::Highlight { rect, .. } => {
-                    shape.draw_rect(&Rect::new(rect[0], rect[1], rect[2], rect[3]))?.finish(&FinishOptions {
-                        color: None,
-                        fill: Some(PdfColor::rgb(1.0, 0.9, 0.2)),
-                        fill_opacity: Some(0.4),
-                        ..Default::default()
-                    })?;
-                }
                 EditOp::Whiteout { rect, .. } => {
                     shape.draw_rect(&Rect::new(rect[0], rect[1], rect[2], rect[3]))?.finish(&FinishOptions {
                         color: Some(PdfColor::rgb(1.0, 1.0, 1.0)),
@@ -558,12 +548,13 @@ impl<F: Fn(Evt)> Worker<F> {
                         ..Default::default()
                     })?;
                 }
-                EditOp::Ink { points, .. } => {
+                EditOp::Ink { points, color, width, opacity, .. } => {
                     let pts: Vec<Point> = points.iter().map(|p| Point::new(p.0, p.1)).collect();
                     shape.draw_polyline(&pts)?.finish(&FinishOptions {
-                        color: Some(PdfColor::rgb(0.1, 0.3, 0.9)),
+                        color: Some(PdfColor::rgb(color[0], color[1], color[2])),
                         fill: None,
-                        width: 2.0,
+                        width: *width,
+                        stroke_opacity: (*opacity < 1.0).then_some(*opacity),
                         line_cap: Some(1),
                         line_join: Some(1),
                         close_path: false,

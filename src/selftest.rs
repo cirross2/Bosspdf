@@ -494,8 +494,22 @@ fn tick(run: &mut Run) {
                     mouse_drag(&app, &[p0, mid, p1]);
                 }
             };
+            // 도구 한 글자 단축키 (영문·한글 자판)
+            let mut keys_seen = Vec::new();
+            for key in ["h", "p", "s", "c", "e", "t", "m", "ㅗ", "ㄴ", "ㅡ"] {
+                let text: SharedString = key.into();
+                ui.window().dispatch_event(WindowEvent::KeyPressed { text: text.clone() });
+                ui.window().dispatch_event(WindowEvent::KeyReleased { text });
+                keys_seen.push(format!("{key}→{}", ui.get_tool()));
+            }
+            run.report.push(format!("도구 단축키: {} (기대 h→3 p→4 s→6 c→2 e→5 t→1 m→0 ㅗ→3 ㄴ→6 ㅡ→0)", keys_seen.join(" ")));
+            // 형광펜은 초록 16pt로 바꿔서 긋는다 (색·굵기 막대 값이 저장까지 가는지)
+            ui.set_hl_color(slint::Color::from_rgb_u8(0x7C, 0xF0, 0x6A));
+            ui.set_hl_pt(16.0);
             ui.set_tool(3);
-            drag((0.10, 0.205), (0.62, 0.235));
+            drag((0.10, 0.22), (0.62, 0.22));
+            ui.set_hl_color(slint::Color::from_rgb_u8(0xFF, 0xE6, 0x33));
+            ui.set_hl_pt(12.0);
             ui.set_tool(2);
             drag((0.10, 0.345), (0.45, 0.375));
             ui.set_tool(1);
@@ -548,17 +562,25 @@ fn tick(run: &mut Run) {
         }
         10 => {
             // 손글씨: 물결 모양으로 그린다
+            app.goto_page(0);
+            ui.set_pen_color(slint::Color::from_rgb_u8(255, 59, 48));
+            ui.set_pen_pt(4.0);
             ui.set_tool(4);
             let points: Vec<LogicalPosition> = (0..=40)
                 .filter_map(|i| {
                     let t = i as f32 / 40.0;
-                    page_point(&app, 0, 0.15 + 0.5 * t, 0.56 + 0.025 * (t * 18.0).sin())
+                    page_point(&app, 0, 0.15 + 0.5 * t, 0.45 + 0.025 * (t * 18.0).sin())
                 })
                 .collect();
             mouse_drag(&app, &points);
             run.report.push(format!("편집 입력 4: 손글씨 {}점", points.len()));
         }
         11 => {
+            let shot = snapshot(run, "5b_pen_bar");
+            run.report.push(format!("손글씨 색·굵기 막대: {shot}"));
+            ui.set_tool(3);
+            let shot = snapshot(run, "5c_highlight_bar");
+            run.report.push(format!("형광펜 색·굵기 막대: {shot}"));
             ui.set_tool(0);
             let (can_undo, dirty) = {
                 let st = app.st.borrow();

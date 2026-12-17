@@ -53,7 +53,8 @@ const TOOL_WHITEOUT: i32 = 2;
 const TOOL_HIGHLIGHT: i32 = 3;
 const TOOL_EDIT_TEXT: i32 = 5;
 /// 손글씨 선 굵기 (pt)
-const PEN_WIDTH_PT: f32 = 2.0;
+/// 형광펜의 투명도 (미리보기와 같은 값)
+const HIGHLIGHT_OPACITY: f32 = 0.4;
 
 thread_local! {
     static APP: RefCell<Option<Rc<App>>> = const { RefCell::new(None) };
@@ -338,7 +339,6 @@ impl App {
         ui.set_content_h(content_h);
         ui.set_zoom_label(format!("{}%", (zoom / PX_PER_PT * 100.0).round() as i32).into());
         ui.set_zoom_px(zoom);
-        ui.set_pen_width(PEN_WIDTH_PT * zoom);
         if let Some(top) = new_scroll {
             let max_top = (content_h - view_h).max(0.0);
             ui.set_scroll_y(-top.clamp(0.0, max_top));
@@ -886,7 +886,7 @@ impl App {
         let _ = self.tx.send(Req::Edit { doc_id, op });
     }
 
-    /// 끌어서 지정한 영역(페이지 안 논리 픽셀)에 가리기 또는 형광펜을 적용
+    /// 끌어서 지정한 영역(페이지 안 논리 픽셀)에 가리기를 적용하거나 텍스트 수정 영역을 고른다
     pub fn edit_rect(&self, page: usize, tool: i32, x0: f32, y0: f32, x1: f32, y1: f32) {
         let rect = {
             let st = self.st.borrow();
@@ -904,7 +904,6 @@ impl App {
         };
         match tool {
             TOOL_WHITEOUT => self.send_edit(EditOp::Whiteout { page, rect }),
-            TOOL_HIGHLIGHT => self.send_edit(EditOp::Highlight { page, rect }),
             TOOL_EDIT_TEXT => {
                 // 영역 안의 기존 텍스트를 엔진에 물어본다 → on_text_found에서 입력창을 띄운다
                 let doc_id = {
@@ -951,7 +950,14 @@ impl App {
             }
         };
         match stroke {
-            Some((page, points)) => self.send_edit(EditOp::Ink { page, points }),
+            Some((page, points)) => {
+                let Some(ui) = self.ui() else { return };
+                let c = ui.get_ink_color();
+                let color = [c.red() as f32 / 255.0, c.green() as f32 / 255.0, c.blue() as f32 / 255.0];
+                let highlight = ui.get_tool() == TOOL_HIGHLIGHT;
+                let width = ui.get_ink_pt().clamp(0.5, 48.0);
+                self.send_edit(EditOp::Ink { page, points, color, width, opacity: if highlight { HIGHLIGHT_OPACITY } else { 1.0 } })
+            }
             None => {
                 if let Some(ui) = self.ui() {
                     ui.set_pen_page(-1);
@@ -1623,6 +1629,7 @@ impl App {
         let current = settings::Settings {
             dark: ui.global::<Theme>().get_dark(),
             sidebar: ui.get_sidebar_visible(),
+            wide_rail: ui.get_rail_wide(),
             // 최대화 중에는 "보통 크기"를 알 수 없으므로 전에 저장한 값을 유지한다
             size: if maximized || window.is_minimized() { previous.size } else { Some((size.width as f32 / scale, size.height as f32 / scale)) },
             position: if maximized || window.is_minimized() { previous.position } else { Some((position.x, position.y)) },
@@ -2101,6 +2108,7 @@ fn main() -> Result<(), slint::PlatformError> {
         let saved = settings::load();
         ui.global::<Theme>().set_dark(saved.dark);
         ui.set_sidebar_visible(saved.sidebar);
+        ui.set_rail_wide(saved.wide_rail);
         if let Some((w, h)) = saved.size {
             ui.window().set_size(slint::LogicalSize::new(w, h));
         }
