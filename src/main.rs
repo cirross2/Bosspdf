@@ -9,6 +9,7 @@ mod output;
 mod print;
 mod selftest;
 mod settings;
+mod sign;
 mod shell;
 mod trace;
 mod updater;
@@ -100,6 +101,17 @@ fn fit_zoom(st: &State, view_w: f32, view_h: f32) -> Option<f32> {
 }
 
 #[derive(Default)]
+/// 놓는 중인 서명 그림. existing이 있으면 쪽에 있던 그림을 고치는 중(쪽에서는 빼 두었다)
+struct SigEdit {
+    page: usize,
+    image: sign::SigImage,
+    existing: Option<String>,
+}
+
+/// 서명 도구 번호(app.slint의 tool)
+const TOOL_SIGN: i32 = 7;
+
+#[derive(Default)]
 struct State {
     doc_id: u64,
     path: String,
@@ -166,6 +178,8 @@ struct State {
     replace: Option<ReplaceCtx>,
     /// 다시 고치려고 쪽에서 뺀 글 상자가 있는 쪽 (입력창이 떠 있는 동안). 넣으면 뺀 것과 한 번에 실행 취소되고, Esc면 되돌린다.
     text_object: Option<usize>,
+    /// 놓는 중인 서명 그림
+    sig: Option<SigEdit>,
     /// 썸네일을 끌어서 옮기는 중: (옮기는 쪽, 끼워 넣을 자리 0..=쪽수)
     thumb_drag: Option<(usize, usize)>,
 }
@@ -1134,6 +1148,152 @@ impl App {
         });
     }
 
+    // ------------------------------------------------------------ 서명 그림
+    /// 서명 단추: PNG·SVG 파일을 골라 지금 보는 쪽 가운데에 놓는다
+    pub fn sig_open(&self) {
+        if self.st.borrow().sizes.is_empty() {
+            return;
+        }
+        let picked = rfd::FileDialog::new().add_filter("서명·도장 그림", &["png", "svg", "svgz"]).set_title("서명 불러오기").pick_file();
+        if let Some(path) = picked {
+            self.sig_load(&path);
+        }
+    }
+
+    /// 파일(고르거나 끌어다 놓은 것)을 읽어 놓기 시작한다
+    pub fn sig_load(&self, path: &std::path::Path) {
+        if self.st.borrow().sizes.is_empty() {
+            self.toast("먼저 PDF를 열어 주세요");
+            return;
+        }
+        let image = match sign::load(path) {
+            Ok(image) => image,
+            Err(message) => {
+                self.toast(&message);
+                return;
+            }
+        };
+        self.sig_accept();
+        let Some(ui) = self.ui() else { return };
+        let (page, place) = {
+            let st = self.st.borrow();
+            let page = st.current_page.min(st.sizes.len() - 1);
+            let (pw, ph) = st.sizes[page];
+            // 보고 있는 화면 가운데 높이에 놓는다(그 쪽 안으로)
+            let mid = (-ui.get_scroll_y() + ui.get_view_h() / 2.0 - st.ys.get(page).copied().unwrap_or(0.0)) / st.zoom.max(0.01);
+            // 기본 크기: 가로 150pt(약 5cm), 세로가 너무 크면 100pt로 맞춘다
+            let aspect = image.h as f32 / image.w.max(1) as f32;
+            let mut w = 150.0f32.min(pw * 0.8);
+            if w * aspect > 100.0 {
+                w = 100.0 / aspect;
+            }
+            let h = w * aspect;
+            (page, sign::Place { cx: pw / 2.0, cy: mid.clamp(h / 2.0, (ph - h / 2.0).max(h / 2.0)), w, h, rot: 0.0, skew: 0.0 })
+        };
+        ui.set_tool(TOOL_SIGN);
+        self.sig_begin(page, image, place, None);
+    }
+
+    fn sig_begin(&self, page: usize, image: sign::SigImage, place: sign::Place, existing: Option<String>) {
+        let Some(ui) = self.ui() else { return };
+        ui.set_sig_cx(place.cx);
+        ui.set_sig_cy(place.cy);
+        ui.set_sig_w(place.w);
+        ui.set_sig_h(place.h);
+        ui.set_sig_rot(place.rot);
+        ui.set_sig_skew(place.skew);
+        ui.set_sig_existing(existing.is_some());
+        self.st.borrow_mut().sig = Some(SigEdit { page, image, existing });
+        ui.set_sig_page(page as i32);
+        self.sig_changed();
+    }
+
+    fn sig_place(ui: &AppWindow) -> sign::Place {
+        sign::Place {
+            cx: ui.get_sig_cx(),
+            cy: ui.get_sig_cy(),
+            w: ui.get_sig_w().max(2.0),
+            h: ui.get_sig_h().max(2.0),
+            rot: ui.get_sig_rot(),
+            skew: ui.get_sig_skew().clamp(-sign::SKEW_MAX, sign::SKEW_MAX),
+        }
+    }
+
+    /// 크기·회전·기울기가 바뀌었을 때: 미리보기를 다시 그린다(옮기기만 했으면 Slint가 그대로 옮긴다)
+    pub fn sig_changed(&self) {
+        let Some(ui) = self.ui() else { return };
+        let st = self.st.borrow();
+        let Some(sig) = st.sig.as_ref() else { return };
+        let place = Self::sig_place(&ui);
+        // 화면 배율보다 넉넉하게(확대해도 덜 흐리게) 그린다
+        let px = st.zoom * ui.window().scale_factor().max(1.0) * 1.5;
+        let (w, h, rgba) = sign::preview(&sig.image, &place, px);
+        let b = place.bounds();
+        ui.set_sig_bw(b[2] - b[0]);
+        ui.set_sig_bh(b[3] - b[1]);
+        let buf = slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&rgba, w, h);
+        ui.set_sig_preview(Image::from_rgba8(buf));
+    }
+
+    /// 놓는 중인 서명을 쪽에 넣는다(놓는 중이 아니면 아무것도 안 한다)
+    pub fn sig_accept(&self) {
+        let Some(ui) = self.ui() else { return };
+        let Some(sig) = self.st.borrow_mut().sig.take() else { return };
+        let place = Self::sig_place(&ui);
+        ui.set_sig_page(-1);
+        let op = match sig.existing {
+            Some(name) => EditOp::Image { page: sig.page, place, image: None, name: Some(name), replace: None, join_undo: true },
+            None => EditOp::Image { page: sig.page, place, image: Some(sig.image), name: None, replace: None, join_undo: false },
+        };
+        self.send_edit(op);
+    }
+
+    /// Esc: 새 서명이면 버리고, 고치던 서명이면 되돌린다
+    pub fn sig_cancel(&self) {
+        let Some(sig) = self.st.borrow_mut().sig.take() else { return };
+        if let Some(ui) = self.ui() {
+            ui.set_sig_page(-1);
+        }
+        if sig.existing.is_some() {
+            self.undo();
+        }
+    }
+
+    /// Delete: 고치던 서명은 이미 쪽에서 빠져 있으므로 다시 넣지 않는다(실행 취소로 되돌릴 수 있다)
+    pub fn sig_delete(&self) {
+        self.st.borrow_mut().sig = None;
+        if let Some(ui) = self.ui() {
+            ui.set_sig_page(-1);
+        }
+    }
+
+    /// 서명 도구로 쪽을 눌렀을 때: 놓는 중이면 넣고, 아니면 그 자리의 서명을 다시 연다
+    pub fn sig_pick(&self, page: usize, x: f32, y: f32) {
+        if self.st.borrow().sig.is_some() {
+            self.sig_accept();
+            return;
+        }
+        let (doc_id, zoom) = {
+            let st = self.st.borrow();
+            (st.doc_id, st.zoom.max(0.01))
+        };
+        let _ = self.tx.send(Req::ImageObjectAt { doc_id, page, x: x / zoom, y: y / zoom });
+    }
+
+    fn on_image_object_found(&self, doc_id: u64, page: usize, object: Option<engine::ImageObject>) {
+        let Some(ui) = self.ui() else { return };
+        if doc_id != self.st.borrow().doc_id || ui.get_tool() != TOOL_SIGN || self.st.borrow().sig.is_some() {
+            return;
+        }
+        let Some(object) = object else {
+            self.toast("서명 그림이 있는 곳을 누르면 다시 고칩니다. 새 서명은 파일을 끌어다 놓거나 서명 단추를 누르세요");
+            return;
+        };
+        // 쪽에서는 빼 두고(넣을 때 다시 그린다) 그 자리에서 고치기 시작한다
+        self.send_edit(EditOp::Image { page, place: object.place, image: None, name: None, replace: Some(object.index), join_undo: false });
+        self.sig_begin(page, object.image, object.place, Some(object.name));
+    }
+
     /// 글 상자 입력을 Esc로 버렸을 때: 고치려고 뺀 글 상자가 있으면 되돌린다
     pub fn cancel_text(&self) {
         if self.st.borrow_mut().text_object.take().is_some() {
@@ -1192,6 +1352,7 @@ impl App {
 
     /// path가 None이면 열어 둔 파일에 저장
     pub fn save(&self, path: Option<String>) {
+        self.sig_accept();
         self.save_with(path, false);
     }
 
@@ -1230,7 +1391,8 @@ impl App {
             st.last_saved = None;
             st.doc_id
         };
-        let _ = self.tx.send(Req::Save { doc_id, path, remove_password });
+        let bake = self.ui().is_some_and(|ui| ui.get_bake_markup());
+        let _ = self.tx.send(Req::Save { doc_id, path, remove_password, bake });
     }
 
     fn save_as(&self) {
@@ -1630,6 +1792,7 @@ impl App {
             dark: ui.global::<Theme>().get_dark(),
             sidebar: ui.get_sidebar_visible(),
             wide_rail: ui.get_rail_wide(),
+            bake_markup: ui.get_bake_markup(),
             // 최대화 중에는 "보통 크기"를 알 수 없으므로 전에 저장한 값을 유지한다
             size: if maximized || window.is_minimized() { previous.size } else { Some((size.width as f32 / scale, size.height as f32 / scale)) },
             position: if maximized || window.is_minimized() { previous.position } else { Some((position.x, position.y)) },
@@ -1968,7 +2131,12 @@ fn drain_events() {
         let evt = EVENTS.lock().ok().and_then(|mut q| q.pop_front());
         let Some(evt) = evt else { break };
         match evt {
-            Evt::Opened { doc_id, path, sizes, encrypted } => app.on_opened(doc_id, path, sizes, encrypted),
+            Evt::Opened { doc_id, path, sizes, encrypted, markup } => {
+                app.on_opened(doc_id, path, sizes, encrypted);
+                if let Some(ui) = app.ui() {
+                    ui.set_has_markup(markup);
+                }
+            }
             Evt::NeedPassword { doc_id, wrong } => app.on_need_password(doc_id, wrong),
             Evt::OpenFailed { doc_id, message } => app.on_open_failed(doc_id, message),
             Evt::Page { doc_id, index, scale, buf } => app.on_page(doc_id, index, scale, buf),
@@ -1983,10 +2151,12 @@ fn drain_events() {
             Evt::EditFailed { doc_id, message } => app.on_edit_failed(doc_id, message),
             Evt::TextFound { doc_id, page, rect, info } => app.on_text_found(doc_id, page, rect, info),
             Evt::TextObjectFound { doc_id, page, object } => app.on_text_object_found(doc_id, page, object),
-            Evt::Saved { doc_id, path, error, encrypted } => {
+            Evt::ImageObjectFound { doc_id, page, object } => app.on_image_object_found(doc_id, page, object),
+            Evt::Saved { doc_id, path, error, encrypted, markup } => {
                 if error.is_none() {
                     if let Some(ui) = app.ui() {
                         ui.set_doc_encrypted(encrypted);
+                        ui.set_has_markup(markup);
                     }
                 }
                 app.on_saved(doc_id, path, error)
@@ -2109,6 +2279,7 @@ fn main() -> Result<(), slint::PlatformError> {
         ui.global::<Theme>().set_dark(saved.dark);
         ui.set_sidebar_visible(saved.sidebar);
         ui.set_rail_wide(saved.wide_rail);
+        ui.set_bake_markup(saved.bake_markup);
         if let Some((w, h)) = saved.size {
             ui.window().set_size(slint::LogicalSize::new(w, h));
         }
@@ -2180,6 +2351,26 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_text_pick(|page, x, y| with_app(|app| app.pick_text(page.max(0) as usize, x, y)));
     ui.on_text_cancelled(|| with_app(|app| app.cancel_text()));
     ui.on_text_deleted(|| with_app(|app| app.delete_text_object()));
+    ui.on_sig_open(|| with_app(|app| app.sig_open()));
+    ui.on_sig_changed(|| with_app(|app| app.sig_changed()));
+    ui.on_sig_accept(|| with_app(|app| app.sig_accept()));
+    ui.on_sig_cancel(|| with_app(|app| app.sig_cancel()));
+    ui.on_sig_delete(|| with_app(|app| app.sig_delete()));
+    ui.on_sig_pick(|page, x, y| with_app(|app| app.sig_pick(page.max(0) as usize, x, y)));
+    // 탐색기에서 끌어다 놓은 PNG·SVG는 서명으로 놓는다. 창 이벤트 안에서 파일 창을 띄우지 않게 이벤트 루프로 넘긴다
+    {
+        use slint::winit_030::{winit::event::WindowEvent, EventResult, WinitWindowAccessor};
+        ui.window().on_winit_window_event(|_, event| {
+            if let WindowEvent::DroppedFile(path) = event {
+                if sign::is_supported(path) {
+                    let path = path.clone();
+                    let _ = slint::invoke_from_event_loop(move || with_app(|app| app.sig_load(&path)));
+                    return EventResult::PreventDefault;
+                }
+            }
+            EventResult::Propagate
+        });
+    }
     ui.on_need_fonts(|| with_app(|app| drop(app.font_catalog())));
     ui.on_page_rotate(|page, delta| with_app(|app| app.rotate_page(page.max(0) as usize, delta)));
     ui.on_page_move(|page, where_| with_app(|app| app.move_page_by(page.max(0) as usize, where_)));

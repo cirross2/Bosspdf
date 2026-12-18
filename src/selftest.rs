@@ -197,6 +197,23 @@ fn tick(run: &mut Run) {
                 run.settle_ticks = 0;
                 return;
             }
+            if let Some(out) = std::env::var_os("BOSSPDF_BAKE_TO") {
+                run.report.push(format!("마크업 있음 {}, 저장 단추 켜짐(그려 넣기 끔) {}", ui.get_has_markup(), ui.get_dirty()));
+                ui.set_bake_markup(true);
+                app.save(Some(out.to_string_lossy().into_owned()));
+                run.step = 120;
+                run.step_started = Instant::now();
+                run.settle_ticks = 0;
+                return;
+            }
+            if std::env::var_os("BOSSPDF_SIGN_TEST").is_some() {
+                app.set_zoom(None);
+                app.goto_page(0);
+                run.step = 100;
+                run.step_started = Instant::now();
+                run.settle_ticks = 0;
+                return;
+            }
             if std::env::var_os("BOSSPDF_TEXTBOX_TEST").is_some() {
                 app.set_zoom(None);
                 app.goto_page(0);
@@ -831,6 +848,129 @@ fn tick(run: &mut Run) {
             finish(run);
             return;
         }
+        // ---- 서명 시험(BOSSPDF_SIGN_TEST="png 경로;svg 경로"): 불러오기 → 끌어 옮기기·크기 → 회전 손잡이 → 회전·기울기 → 넣기·저장 → 다시 눌러 고치기 → SVG
+        100 => {
+            let paths = std::env::var("BOSSPDF_SIGN_TEST").unwrap_or_default();
+            let png = paths.split(';').next().unwrap_or_default().to_string();
+            app.sig_load(std::path::Path::new(&png));
+            run.report.push(format!(
+                "서명 불러오기: 놓는 중 {}, 쪽 {}, 크기 {:.0}x{:.0}pt, 도구 {}",
+                app.st.borrow().sig.is_some(),
+                ui.get_sig_page(),
+                ui.get_sig_w(),
+                ui.get_sig_h(),
+                ui.get_tool()
+            ));
+        }
+        101 => {
+            let shot = snapshot(run, "sg1_loaded");
+            run.report.push(format!("화면: {shot}"));
+            let zoom = app.st.borrow().zoom;
+            let (cx, cy, w0) = (ui.get_sig_cx(), ui.get_sig_cy(), ui.get_sig_w());
+            if let Some(origin) = page_point(&app, 0, 0.0, 0.0) {
+                // 몸통을 끌어 오른쪽 아래로 (화면 60, 40px)
+                let a = LogicalPosition::new(origin.x + cx * zoom, origin.y + cy * zoom);
+                mouse_drag(&app, &[a, LogicalPosition::new(a.x + 30.0, a.y + 20.0), LogicalPosition::new(a.x + 60.0, a.y + 40.0)]);
+                // 크기 손잡이(감싸는 사각형 오른쪽 아래)를 바깥으로 끈다
+                let (cx, cy) = (ui.get_sig_cx(), ui.get_sig_cy());
+                let c = LogicalPosition::new(origin.x + (cx + ui.get_sig_bw() / 2.0) * zoom, origin.y + (cy + ui.get_sig_bh() / 2.0) * zoom);
+                mouse_drag(&app, &[c, LogicalPosition::new(c.x + 20.0, c.y + 10.0), LogicalPosition::new(c.x + 40.0, c.y + 20.0)]);
+                run.report.push(format!(
+                    "옮기기: 가운데 ({cx:.0}, {cy:.0})pt, 크기 {w0:.0} → {:.0}pt (커짐 {})",
+                    ui.get_sig_w(),
+                    ui.get_sig_w() > w0
+                ));
+                // 회전 손잡이(위 동그라미)를 그림 오른쪽으로 끌면 90°
+                let (bh, cx, cy) = (ui.get_sig_bh(), ui.get_sig_cx(), ui.get_sig_cy());
+                let r = LogicalPosition::new(origin.x + cx * zoom, origin.y + (cy - bh / 2.0) * zoom - 23.0);
+                let right = LogicalPosition::new(origin.x + cx * zoom + 120.0, origin.y + cy * zoom + 1.0);
+                mouse_drag(&app, &[r, LogicalPosition::new(r.x + 60.0, r.y + 10.0), right]);
+                run.report.push(format!("회전 손잡이: {}°", ui.get_sig_rot()));
+            }
+            // 막대로 회전 30°, 기울기 -15°
+            ui.set_sig_rot(30.0);
+            ui.set_sig_skew(-15.0);
+            app.sig_changed();
+            run.report.push(format!("회전·기울기 뒤 감싸는 크기 {:.0}x{:.0}pt", ui.get_sig_bw(), ui.get_sig_bh()));
+        }
+        102 => {
+            let shot = snapshot(run, "sg2_rotated");
+            run.report.push(format!("화면: {shot}"));
+            press(&app, Key::Return);
+        }
+        103 => {
+            let shot = snapshot(run, "sg3_added");
+            run.report.push(format!("넣은 뒤: 놓기 끝 {}, 화면 {shot}", ui.get_sig_page() == -1));
+            app.save(Some(format!("{}/sign1.pdf", run.dir)));
+        }
+        104 => {
+            run.report.push(format!("저장본1: {}", signs_in(&format!("{}/sign1.pdf", run.dir))));
+            // 넣은 서명 가운데를 서명 도구로 누르면 다시 열린다
+            let zoom = app.st.borrow().zoom;
+            let (cx, cy) = (ui.get_sig_cx(), ui.get_sig_cy());
+            if let Some(origin) = page_point(&app, 0, 0.0, 0.0) {
+                let p = LogicalPosition::new(origin.x + cx * zoom, origin.y + cy * zoom);
+                mouse_drag(&app, &[p, p]);
+            }
+        }
+        105 => {
+            run.report.push(format!(
+                "다시 누름: 고치는 중 {}, 회전 {}° 기울기 {}°, 크기 {:.0}x{:.0}pt",
+                ui.get_sig_existing() && ui.get_sig_page() == 0,
+                ui.get_sig_rot(),
+                ui.get_sig_skew(),
+                ui.get_sig_w(),
+                ui.get_sig_h()
+            ));
+            let shot = snapshot(run, "sg4_reopened");
+            run.report.push(format!("화면: {shot}"));
+            ui.set_sig_rot(-20.0);
+            ui.set_sig_skew(0.0);
+            app.sig_changed();
+            press(&app, Key::Return);
+        }
+        106 => {
+            app.save(Some(format!("{}/sign2.pdf", run.dir)));
+        }
+        107 => {
+            run.report.push(format!("저장본2(고친 뒤): {}", signs_in(&format!("{}/sign2.pdf", run.dir))));
+            let paths = std::env::var("BOSSPDF_SIGN_TEST").unwrap_or_default();
+            if let Some(svg) = paths.split(';').nth(1) {
+                app.goto_page(1);
+                app.sig_load(std::path::Path::new(svg));
+                run.report.push(format!("SVG 불러오기: 놓는 중 {}, 쪽 {}, 크기 {:.0}x{:.0}pt", app.st.borrow().sig.is_some(), ui.get_sig_page(), ui.get_sig_w(), ui.get_sig_h()));
+            }
+        }
+        108 => {
+            let shot = snapshot(run, "sg5_svg");
+            run.report.push(format!("화면: {shot}"));
+            // Esc는 새 서명을 버린다 → 다시 불러와 넣는다
+            press(&app, Key::Escape);
+            run.report.push(format!("Esc 뒤 놓기 끝 {}", ui.get_sig_page() == -1 && app.st.borrow().sig.is_none()));
+            let paths = std::env::var("BOSSPDF_SIGN_TEST").unwrap_or_default();
+            if let Some(svg) = paths.split(';').nth(1) {
+                app.sig_load(std::path::Path::new(svg));
+            }
+            press(&app, Key::Return);
+        }
+        109 => {
+            app.save(Some(format!("{}/sign3.pdf", run.dir)));
+        }
+        110 => {
+            run.report.push(format!("저장본3(SVG 더함): {}", signs_in(&format!("{}/sign3.pdf", run.dir))));
+            finish(run);
+            return;
+        }
+        // ---- 마크업 그려 넣기 저장(BOSSPDF_BAKE_TO=저장 경로)
+        120 => {
+            let out = std::env::var("BOSSPDF_BAKE_TO").unwrap_or_default();
+            let left = mupdf::pdf::PdfDocument::open(&out).map(|d| crate::engine::has_markup(&d));
+            run.report.push(format!("그려 넣고 저장: 남은 마크업 {left:?}, 화면 마크업 표시 {}", ui.get_has_markup()));
+            let shot = snapshot(run, "bk1_saved");
+            run.report.push(format!("화면: {shot}"));
+            finish(run);
+            return;
+        }
         _ => {
             finish(run);
             return;
@@ -849,6 +989,19 @@ fn text_objects_in(path: &str) -> String {
     let list: Vec<String> = objects.iter().map(|o| format!("\"{}\" [{:.0}, {:.0}, {:.0}, {:.0}] {}pt {} 굵게 {}", o.text, o.rect[0], o.rect[1], o.rect[2], o.rect[3], o.style.size, o.family, o.bold)).collect();
     let found = objects.iter().all(|o| o.text.split_whitespace().all(|w| page_text.contains(w)));
     format!("글 상자 {}개 {:?}, 쪽 글자에 모두 있음 {found}", objects.len(), list)
+}
+
+/// 저장한 PDF의 서명 그림들(쪽마다 가운데에서 찾아 자리·픽셀 크기)
+fn signs_in(path: &str) -> String {
+    let Ok(doc) = mupdf::pdf::PdfDocument::open(path) else { return format!("{path} 열기 실패") };
+    let count = doc.page_count().unwrap_or(0) as usize;
+    let mut out = Vec::new();
+    for page in 0..count {
+        for o in crate::engine::image_objects(&doc, page) {
+            out.push(format!("{}쪽 {} 가운데 ({:.0}, {:.0}) {:.0}x{:.0}pt 회전 {}° 기울기 {}° 그림 {}x{}", page + 1, o.name, o.place.cx, o.place.cy, o.place.w, o.place.h, o.place.rot, o.place.skew, o.image.w, o.image.h));
+        }
+    }
+    format!("서명 {}개 {:?}", out.len(), out)
 }
 
 /// 저장한 PDF 첫 쪽의 글 상자·도형과 테두리·채우기

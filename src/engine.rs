@@ -35,6 +35,19 @@ pub enum EditOp {
     /// - replace가 있으면 그 글 상자(TextObject.index)를 먼저 뺀다. text가 비어 있으면 빼기만 한다
     /// - join_undo면 바로 앞의 편집과 한 번에 실행 취소된다(고치려고 뺀 것과 다시 넣은 것)
     TextBox { page: usize, rect: [f32; 4], text: String, style: TextStyle, family: String, bold: bool, boxed: BoxStyle, replace: Option<usize>, join_undo: bool },
+    /// 서명·도장 그림. image가 있으면 새로 넣고, 없고 name이 있으면 쪽에 이미 있는 그 그림을 이 자리에 다시 그린다.
+    /// replace가 있으면 그 그림(ImageObject.index)을 먼저 뺀다(image도 name도 없으면 빼기만). join_undo는 TextBox와 같다.
+    Image { page: usize, place: crate::sign::Place, image: Option<crate::sign::SigImage>, name: Option<String>, replace: Option<usize>, join_undo: bool },
+}
+
+/// 이 앱이 넣은 서명 그림 하나. 쪽의 내용 스트림 하나가 그림 하나이고, 스트림 첫 줄의 주석에 자리를 적어 둔다.
+#[derive(Clone)]
+pub struct ImageObject {
+    pub index: usize,
+    pub place: crate::sign::Place,
+    /// 쪽 Resources/XObject 안의 이름
+    pub name: String,
+    pub image: crate::sign::SigImage,
 }
 
 /// 이 앱이 넣은 글 상자 하나. 쪽의 내용 스트림 하나가 글 상자 하나이고, 스트림 첫 줄의 주석에 값을 적어 둔다.
@@ -86,6 +99,7 @@ impl BoxStyle {
 pub const BOX_PAD: f32 = 4.0;
 
 const TEXT_MARK: &[u8] = b"%BossPDFText ";
+const IMAGE_MARK: &[u8] = b"%BossPDFImage ";
 /// 글 상자의 줄 간격(글자 크기에 대한 비율)
 pub const TEXTBOX_LINE: f32 = 1.2;
 
@@ -126,7 +140,7 @@ pub struct TextInfo {
 impl EditOp {
     fn page(&self) -> usize {
         match self {
-            EditOp::Whiteout { page, .. } | EditOp::Ink { page, .. } | EditOp::Text { page, .. } | EditOp::TextBox { page, .. } => *page,
+            EditOp::Whiteout { page, .. } | EditOp::Ink { page, .. } | EditOp::Text { page, .. } | EditOp::TextBox { page, .. } | EditOp::Image { page, .. } => *page,
         }
     }
 }
@@ -143,9 +157,12 @@ pub enum Req {
     TextAt { doc_id: u64, page: usize, rect: [f32; 4] },
     /// 그 자리(pt)에 이 앱이 넣은 글 상자가 있는지 (글자 도구로 눌렀을 때)
     TextObjectAt { doc_id: u64, page: usize, x: f32, y: f32, shapes: bool },
+    /// 그 자리(pt)에 이 앱이 넣은 서명 그림이 있는지
+    ImageObjectAt { doc_id: u64, page: usize, x: f32, y: f32 },
     Undo { doc_id: u64 },
     /// path가 None이면 열어 둔 파일에 덮어쓴다. remove_password면 암호를 풀어서 저장한다
-    Save { doc_id: u64, path: Option<String>, remove_password: bool },
+    /// bake: 저장할 때 주석(마크업)을 쪽 내용으로 그려 넣기
+    Save { doc_id: u64, path: Option<String>, remove_password: bool, bake: bool },
     /// 열어 둔 문서의 일부 쪽을 내보낸다 (pages: 0부터 시작하는 쪽 번호)
     Export { doc_id: u64, pages: Vec<usize>, kind: crate::output::ExportKind },
     Print { doc_id: u64, job: crate::print::PrintJob },
@@ -154,7 +171,7 @@ pub enum Req {
 }
 
 pub enum Evt {
-    Opened { doc_id: u64, path: String, sizes: Vec<(f32, f32)>, encrypted: bool },
+    Opened { doc_id: u64, path: String, sizes: Vec<(f32, f32)>, encrypted: bool, markup: bool },
     NeedPassword { doc_id: u64, wrong: bool },
     OpenFailed { doc_id: u64, message: String },
     Page { doc_id: u64, index: usize, scale: f32, buf: PixelBuf },
@@ -172,7 +189,8 @@ pub enum Evt {
     EditFailed { doc_id: u64, message: String },
     TextFound { doc_id: u64, page: usize, rect: [f32; 4], info: TextInfo },
     TextObjectFound { doc_id: u64, page: usize, object: Option<TextObject> },
-    Saved { doc_id: u64, path: String, error: Option<String>, encrypted: bool },
+    ImageObjectFound { doc_id: u64, page: usize, object: Option<ImageObject> },
+    Saved { doc_id: u64, path: String, error: Option<String>, encrypted: bool, markup: bool },
     /// 오래 걸리는 작업의 진행 상황 (알림으로 보여 줄 문장)
     Progress { message: String },
     /// 내보내기·합치기·인쇄 결과. result는 사용자에게 보여 줄 문장, open은 이어서 열 파일
@@ -316,14 +334,20 @@ impl<F: Fn(Evt)> Worker<F> {
                     (self.emit)(Evt::TextObjectFound { doc_id, page, object });
                 }
             }
+            Req::ImageObjectAt { doc_id, page, x, y } => {
+                if doc_id == self.doc_id {
+                    let object = self.doc.as_ref().and_then(|doc| image_object_at(doc, page, x, y));
+                    (self.emit)(Evt::ImageObjectFound { doc_id, page, object });
+                }
+            }
             Req::Undo { doc_id } => {
                 if doc_id == self.doc_id {
                     self.undo_last();
                 }
             }
-            Req::Save { doc_id, path, remove_password } => {
+            Req::Save { doc_id, path, remove_password, bake } => {
                 if doc_id == self.doc_id {
-                    self.save(path, remove_password);
+                    self.save(path, remove_password, bake);
                 }
             }
             Req::Export { doc_id, pages, kind } => {
@@ -398,7 +422,8 @@ impl<F: Fn(Evt)> Worker<F> {
         self.doc = Some(doc);
         self.path = path.clone();
         self.password = if encrypted { password } else { None };
-        (self.emit)(Evt::Opened { doc_id, path, sizes, encrypted });
+        let markup = self.doc.as_ref().is_some_and(has_markup);
+        (self.emit)(Evt::Opened { doc_id, path, sizes, encrypted, markup });
     }
 
     /// 작업 하나를 처리한다 (중간중간 새 요청을 받을 수 있게 짧게 끊는다)
@@ -533,11 +558,14 @@ impl<F: Fn(Evt)> Worker<F> {
         doc.write_to(&mut snapshot).map_err(|e| format!("실행 취소 지점을 만들 수 없습니다: {e}"))?;
 
         let font = font_key.as_ref().and_then(|key| self.fonts.get(key));
-        let join_undo = matches!(op, EditOp::TextBox { join_undo: true, .. }) && !self.undo.is_empty();
+        let join_undo = matches!(op, EditOp::TextBox { join_undo: true, .. } | EditOp::Image { join_undo: true, .. }) && !self.undo.is_empty();
         let drawn = (|| -> Result<(), mupdf::Error> {
             let mut page = doc.load_pdf_page(op.page() as i32)?;
             if let EditOp::TextBox { .. } = &op {
                 return draw_textbox(doc, &mut page, &op, font);
+            }
+            if let EditOp::Image { .. } = &op {
+                return draw_image(doc, &mut page, &op);
             }
             let mut shape = Shape::new(&mut page)?;
             match &op {
@@ -561,7 +589,7 @@ impl<F: Fn(Evt)> Worker<F> {
                         ..Default::default()
                     })?;
                 }
-                EditOp::TextBox { .. } => {}
+                EditOp::TextBox { .. } | EditOp::Image { .. } => {}
                 EditOp::Text { x, y, baseline, text, style, lineheight, cover, .. } => {
                     if let Some(rect) = cover {
                         shape.draw_rect(&Rect::new(rect[0], rect[1], rect[2], rect[3]))?.finish(&FinishOptions {
@@ -735,18 +763,25 @@ impl<F: Fn(Evt)> Worker<F> {
         Ok(doc)
     }
 
-    fn save(&mut self, target: Option<String>, remove_password: bool) {
+    fn save(&mut self, target: Option<String>, remove_password: bool, bake: bool) {
         let path = target.unwrap_or_else(|| self.path.clone());
-        let result = self.save_to(&path, remove_password);
+        let result = self.save_to(&path, remove_password, bake);
         if result.is_ok() {
             self.path = path.clone();
             self.unsaved_edits = 0;
         }
         let encrypted = self.password.is_some();
-        (self.emit)(Evt::Saved { doc_id: self.doc_id, path, error: result.err(), encrypted });
+        let markup = self.doc.as_ref().is_some_and(has_markup);
+        (self.emit)(Evt::Saved { doc_id: self.doc_id, path, error: result.err(), encrypted, markup });
     }
 
-    fn save_to(&mut self, path: &str, remove_password: bool) -> Result<(), String> {
+    fn save_to(&mut self, path: &str, remove_password: bool, bake: bool) -> Result<(), String> {
+        // 다른 앱·기기에서 단 주석(형광펜·펜·도장 등)을 쪽 내용으로 그려 넣는다. 링크와 입력 양식은 그대로 둔다.
+        if bake {
+            if let Some(doc) = self.doc.as_mut().filter(|d| has_markup(d)) {
+                doc.bake(true, false).map_err(|e| format!("마크업을 그려 넣지 못했습니다: {e}"))?;
+            }
+        }
         let Some(doc) = self.doc.as_ref() else { return Err("열린 문서가 없습니다.".into()) };
         let mut options = PdfWriteOptions::default();
         options.set_garbage_level(3).set_compress(true);
@@ -789,6 +824,18 @@ impl<F: Fn(Evt)> Worker<F> {
         }
         Ok(())
     }
+}
+
+/// 그려 넣을 주석(링크·입력 양식·팝업 말고)이 있는지
+pub fn has_markup(doc: &PdfDocument) -> bool {
+    let count = doc.page_count().unwrap_or(0);
+    (0..count).any(|i| {
+        let Ok(Some(annots)) = doc.find_page(i).and_then(|p| p.get_dict("Annots")) else { return false };
+        (0..annots.len().unwrap_or(0) as i32).any(|j| {
+            let subtype = annots.get_array(j).ok().flatten().and_then(|a| a.get_dict("Subtype").ok().flatten()).and_then(|s| s.as_name().ok());
+            !matches!(subtype.as_deref(), Some(b"Link" | b"Widget" | b"Popup") | None)
+        })
+    })
 }
 
 fn page_geometry(doc: &Document) -> Option<(Vec<(f32, f32)>, Vec<(f32, f32)>)> {
@@ -920,6 +967,126 @@ fn draw_textbox(doc: &mut PdfDocument, page: &mut mupdf::pdf::PdfPage, op: &Edit
     bytes.extend_from_slice(&last.read_stream()?);
     last.write_stream_buffer(&mupdf::Buffer::from_bytes(&bytes)?)?;
     Ok(())
+}
+
+/// 서명 그림을 넣는다(replace가 있으면 그 그림을 먼저 뺀다). 넣은 내용 스트림 첫 줄에 자리를 적어 두어 나중에 다시 고칠 수 있다.
+fn draw_image(doc: &mut PdfDocument, page: &mut mupdf::pdf::PdfPage, op: &EditOp) -> Result<(), mupdf::Error> {
+    let EditOp::Image { place, image, name, replace, .. } = op else { return Ok(()) };
+    if let Some(index) = replace {
+        let mut contents = page_contents(page)?.ok_or_else(|| mupdf::Error::InvalidArgument("서명을 찾지 못했습니다".into()))?;
+        let mine = contents.get_array(*index as i32)?.map(|o| o.read_stream()).transpose()?.is_some_and(|b| b.starts_with(IMAGE_MARK));
+        if !mine {
+            return Err(mupdf::Error::InvalidArgument("고치려던 서명이 바뀌었습니다. 다시 눌러 주세요".into()));
+        }
+        contents.array_delete(*index as i32)?;
+    }
+    if image.is_none() && name.is_none() {
+        return Ok(());
+    }
+    // 페이지 좌표(왼쪽 위 기준) → PDF 사용자 좌표
+    let to_user = page.ctm()?.invert().ok_or(mupdf::Error::NonInvertibleMatrix)?;
+    let m = place.image_matrix();
+    let vec = |x: f32, y: f32| (x * to_user.a + y * to_user.c, x * to_user.b + y * to_user.d);
+    let (sx, sy) = vec(m[0], m[1]);
+    let (tx, ty) = vec(m[2], m[3]);
+    let (ox, oy) = vec(m[4], m[5]);
+    let (ox, oy) = (ox + to_user.e, oy + to_user.f);
+    // 앞 내용이 좌표계를 바꿔 둔 채 끝나도 영향이 없게 감싼다(Shape::commit과 같다)
+    page.wrap_contents(doc)?;
+    let name = match (image, name) {
+        (Some(img), _) => {
+            let rgb = Colorspace::device_rgb();
+            let mut pix = mupdf::Pixmap::new_with_w_h(&rgb, img.w as i32, img.h as i32, true)?;
+            let stride = pix.stride() as usize;
+            let row = img.w as usize * 4;
+            let samples = pix.samples_mut();
+            for y in 0..img.h as usize {
+                samples[y * stride..y * stride + row].copy_from_slice(&img.rgba[y * row..(y + 1) * row]);
+            }
+            // 쪽에 그림 자원을 더한다(insert_image가 이름을 정하고 내용을 하나 넣는데, 그 내용은 아래에서 바꾼다)
+            page.insert_image(doc, Rect::new(0.0, 0.0, 1.0, 1.0), mupdf::pdf::PageImageSource::Pixmap(&pix), Default::default())?.name
+        }
+        (None, Some(n)) => n.clone(),
+        (None, None) => unreachable!(),
+    };
+    let meta = serde_json::json!({ "name": name, "cx": place.cx, "cy": place.cy, "w": place.w, "h": place.h, "rot": place.rot, "skew": place.skew });
+    let hex: String = meta.to_string().bytes().map(|b| format!("{b:02x}")).collect();
+    let body = format!("q\n{} {} {} {} {} {} cm\n/{} Do\nQ\n", sx, sy, tx, ty, ox, oy, name);
+    let mut bytes = IMAGE_MARK.to_vec();
+    bytes.extend_from_slice(hex.as_bytes());
+    bytes.push(b'\n');
+    bytes.extend_from_slice(body.as_bytes());
+    if image.is_some() {
+        // insert_image가 만든 빈 내용(맨 끝)을 우리 것으로 채운다
+        let contents = page_contents(page)?.ok_or_else(|| mupdf::Error::InvalidArgument("서명을 넣지 못했습니다".into()))?;
+        let count = contents.len()?;
+        let Some(mut last) = contents.get_array(count as i32 - 1)? else { return Ok(()) };
+        last.write_stream_buffer(&mupdf::Buffer::from_bytes(&bytes)?)?;
+    } else {
+        page.insert_contents(doc, &bytes, true)?;
+    }
+    Ok(())
+}
+
+/// 쪽에 이 앱이 넣은 서명 그림들의 (Contents 위치, 자리, 이름)
+fn image_marks(page: &mupdf::pdf::PdfPage) -> Result<Vec<(usize, crate::sign::Place, String)>, mupdf::Error> {
+    let Some(contents) = page_contents(page)? else { return Ok(Vec::new()) };
+    let mut out = Vec::new();
+    for i in 0..contents.len()? {
+        let Some(stream) = contents.get_array(i as i32)? else { continue };
+        let bytes = stream.read_stream()?;
+        if !bytes.starts_with(IMAGE_MARK) {
+            continue;
+        }
+        let hex = &bytes[IMAGE_MARK.len()..bytes.iter().position(|&b| b == b'\n').unwrap_or(bytes.len())];
+        let raw: Option<Vec<u8>> = hex.chunks(2).map(|c| std::str::from_utf8(c).ok().and_then(|s| u8::from_str_radix(s, 16).ok())).collect();
+        let Some(v) = raw.and_then(|r| serde_json::from_slice::<serde_json::Value>(&r).ok()) else { continue };
+        let num = |k: &str| v.get(k).and_then(|n| n.as_f64()).map(|n| n as f32);
+        let (Some(cx), Some(cy), Some(w), Some(h), Some(name)) = (num("cx"), num("cy"), num("w"), num("h"), v.get("name").and_then(|n| n.as_str())) else { continue };
+        let place = crate::sign::Place { cx, cy, w, h, rot: num("rot").unwrap_or(0.0), skew: num("skew").unwrap_or(0.0) };
+        out.push((i as usize, place, name.to_string()));
+    }
+    Ok(out)
+}
+
+/// 쪽의 서명 그림 모두(자동 점검용)
+pub fn image_objects(doc: &PdfDocument, index: usize) -> Vec<ImageObject> {
+    let Ok(page) = doc.load_pdf_page(index as i32) else { return Vec::new() };
+    let marks = image_marks(&page).unwrap_or_default();
+    marks.into_iter().filter_map(|(i, place, name)| Some(ImageObject { index: i, image: image_pixels(&page, &name)?, place, name })).collect()
+}
+
+/// 누른 자리(pt)에 있는 서명 그림(겹치면 위의 것)과 그 픽셀
+fn image_object_at(doc: &PdfDocument, index: usize, x: f32, y: f32) -> Option<ImageObject> {
+    let page = doc.load_pdf_page(index as i32).ok()?;
+    let (i, place, name) = image_marks(&page).ok()?.into_iter().rev().find(|(_, p, _)| p.contains(x, y, 3.0))?;
+    let image = image_pixels(&page, &name)?;
+    Some(ImageObject { index: i, place, name, image })
+}
+
+/// 쪽 Resources/XObject의 그림을 곧은 알파 RGBA로 (이 앱이 넣은 8비트 RGB·회색 + SMask 그림만)
+fn image_pixels(page: &mupdf::pdf::PdfPage, name: &str) -> Option<crate::sign::SigImage> {
+    let res = page.object().get_dict_inheritable("Resources").ok()??;
+    let xobj = res.get_dict("XObject").ok()??;
+    let obj = xobj.get_dict(name).ok()??;
+    let int = |o: &mupdf::pdf::PdfObject, k: &str| o.get_dict(k).ok().flatten().and_then(|v| v.as_int().ok());
+    let (w, h) = (int(&obj, "Width")? as usize, int(&obj, "Height")? as usize);
+    if w == 0 || h == 0 || int(&obj, "BitsPerComponent").unwrap_or(8) != 8 {
+        return None;
+    }
+    let data = obj.read_stream().ok()?;
+    let n = data.len() / (w * h);
+    if n != 1 && n != 3 {
+        return None;
+    }
+    let alpha = obj.get_dict("SMask").ok().flatten().and_then(|m| m.read_stream().ok()).filter(|a| a.len() >= w * h);
+    let mut rgba = Vec::with_capacity(w * h * 4);
+    for i in 0..w * h {
+        let px = &data[i * n..i * n + n];
+        let (r, g, b) = if n == 3 { (px[0], px[1], px[2]) } else { (px[0], px[0], px[0]) };
+        rgba.extend_from_slice(&[r, g, b, alpha.as_ref().map_or(255, |a| a[i])]);
+    }
+    Some(crate::sign::SigImage { w: w as u32, h: h as u32, rgba })
 }
 
 /// 쪽의 Contents 배열 (배열이 아니면 None)

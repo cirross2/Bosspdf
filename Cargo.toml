@@ -1,6 +1,6 @@
 [package]
 name = "bosspdf"
-version = "2.0.5"
+version = "2.0.6"
 edition = "2021"
 description = "BossPDF - PDF viewer and editor"
 
@@ -15,7 +15,7 @@ path = "src/main.rs"
 mupdf = { version = "0.8.0", default-features = false, features = ["base14-fonts"] }
 # 화면: 기본은 GPU(femtovg). 큰 화면 스크롤이 소프트웨어 방식보다 훨씬 부드럽다.
 # 소프트웨어 방식은 GPU를 못 쓰는 환경용 예비 (환경 변수 SLINT_BACKEND=winit-software)
-slint = { version = "1.18.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg", "renderer-software", "raw-window-handle-06"] }
+slint = { version = "1.18.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg", "renderer-software", "raw-window-handle-06", "unstable-winit-030"] }
 rfd = "0.18.0"
 winreg = "0.56.0"
 image = { version = "0.25.10", default-features = false, features = ["jpeg", "png", "webp", "bmp", "gif", "tiff"] }
@@ -23,6 +23,8 @@ raw-window-handle = "0.6"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Security", "Win32_Storage_Xps", "Win32_System_Memory", "Win32_System_Threading", "Win32_UI_Controls_Dialogs", "Win32_UI_WindowsAndMessaging"] }
 windows = { version = "0.62", features = ["Media_Ocr", "Globalization", "Graphics_Imaging", "Storage_Streams", "Foundation_Collections", "Web_Http", "Web_Http_Headers", "Foundation"] }
 serde_json = "1.0.154"
+# 서명 SVG 그리기
+resvg = { version = "0.45", default-features = false, features = ["text", "system-fonts"] }
 
 [build-dependencies]
 slint-build = "1.18.1"
