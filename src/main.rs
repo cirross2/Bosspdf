@@ -10,6 +10,7 @@ mod print;
 mod selftest;
 mod settings;
 mod sign;
+mod sign_pieces;
 mod shell;
 mod trace;
 mod updater;
@@ -180,6 +181,9 @@ struct State {
     text_object: Option<usize>,
     /// 놓는 중인 서명 그림
     sig: Option<SigEdit>,
+    /// 서명 창: 지금 이름의 음절과 글자별 배치(손글씨 조각 사인)
+    mk_chars: Vec<String>,
+    mk_letters: Vec<sign_pieces::Letter>,
     /// 썸네일을 끌어서 옮기는 중: (옮기는 쪽, 끼워 넣을 자리 0..=쪽수)
     thumb_drag: Option<(usize, usize)>,
 }
@@ -1166,13 +1170,89 @@ impl App {
             self.toast("먼저 PDF를 열어 주세요");
             return;
         }
-        let image = match sign::load(path) {
-            Ok(image) => image,
-            Err(message) => {
-                self.toast(&message);
-                return;
+        match sign::load(path) {
+            Ok(image) => self.sig_start(image),
+            Err(message) => self.toast(&message),
+        }
+    }
+
+    /// 서명 창의 이름이 바뀔 때: 음절이 바뀌었으면 글자별 조절을 기본값으로 새로 만들고 미리보기를 다시 그린다
+    pub fn mk_changed(&self) {
+        let Some(ui) = self.ui() else { return };
+        let chars = sign_pieces::syllables(&ui.get_mk_name()).unwrap_or_default();
+        if chars != self.st.borrow().mk_chars {
+            let letters = sign_pieces::default_letters(chars.len());
+            let rows: Vec<MkLetter> = chars.iter().zip(&letters).map(|(c, l)| MkLetter { ch: c.into(), gap: l.gap, dy: l.dy, size: l.size }).collect();
+            ui.set_mk_letters(ModelRc::new(VecModel::from(rows)));
+            let mut st = self.st.borrow_mut();
+            st.mk_chars = chars;
+            st.mk_letters = letters;
+        }
+        self.mk_redraw();
+    }
+
+    /// 서명 창의 조절 막대: 글자 i의 kind(0 간격, 1 높이, 2 크기)를 v로. i < 0이면 기울기·잉크만 바뀐 것
+    pub fn mk_adjust(&self, i: i32, kind: i32, v: f32) {
+        if let Ok(i) = usize::try_from(i) {
+            if let Some(l) = self.st.borrow_mut().mk_letters.get_mut(i) {
+                match kind {
+                    0 => l.gap = v,
+                    1 => l.dy = v,
+                    _ => l.size = v,
+                }
+                // 화면 막대도 같은 값으로 (코드에서 바꿨을 때)
+                if let Some(ui) = self.ui() {
+                    let rows = ui.get_mk_letters();
+                    if let Some(mut r) = rows.row_data(i) {
+                        (r.gap, r.dy, r.size) = (l.gap, l.dy, l.size);
+                        rows.set_row_data(i, r);
+                    }
+                }
             }
-        };
+        }
+        self.mk_redraw();
+    }
+
+    /// 지금 서명 창 설정으로 사인 그림을 만든다 (긴 변 max_side 픽셀 이하)
+    fn mk_compose(&self, max_side: f32) -> Result<sign::SigImage, String> {
+        let ui = self.ui().ok_or("창이 없습니다")?;
+        const INKS: [(u8, u8, u8); 3] = [(20, 30, 90), (25, 25, 28), (30, 70, 190)];
+        let ink = INKS[ui.get_mk_ink().clamp(0, 2) as usize];
+        let letters = self.st.borrow().mk_letters.clone();
+        sign_pieces::compose(&ui.get_mk_name(), &letters, ui.get_mk_tilt(), ink, max_side)
+    }
+
+    fn mk_redraw(&self) {
+        let Some(ui) = self.ui() else { return };
+        match self.mk_compose(720.0) {
+            Ok(img) => {
+                ui.set_mk_preview(Image::from_rgba8(slint::SharedPixelBuffer::<slint::Rgba8Pixel>::clone_from_slice(&img.rgba, img.w, img.h)));
+                ui.set_mk_msg("".into());
+            }
+            Err(message) => {
+                ui.set_mk_preview(Image::default());
+                ui.set_mk_msg(message.into());
+            }
+        }
+    }
+
+    /// 서명 창의 [넣기]: 만든 사인을 보던 쪽에 놓기 시작한다 (PDF에 넣는 그림은 긴 변 2000픽셀)
+    pub fn mk_insert(&self) {
+        let Some(ui) = self.ui() else { return };
+        match self.mk_compose(2000.0) {
+            Ok(image) => {
+                ui.set_sign_open(false);
+                self.sig_start(image);
+            }
+            Err(message) => self.toast(&message),
+        }
+    }
+
+    /// 그림(불러오거나 만든 것)을 보던 쪽에 놓기 시작한다
+    pub fn sig_start(&self, image: sign::SigImage) {
+        if self.st.borrow().sizes.is_empty() {
+            return;
+        }
         self.sig_accept();
         let Some(ui) = self.ui() else { return };
         let (page, place) = {
@@ -2352,6 +2432,9 @@ fn main() -> Result<(), slint::PlatformError> {
     ui.on_text_cancelled(|| with_app(|app| app.cancel_text()));
     ui.on_text_deleted(|| with_app(|app| app.delete_text_object()));
     ui.on_sig_open(|| with_app(|app| app.sig_open()));
+    ui.on_mk_changed(|| with_app(|app| app.mk_changed()));
+    ui.on_mk_adjust(|i, kind, v| with_app(|app| app.mk_adjust(i, kind, v)));
+    ui.on_mk_insert(|| with_app(|app| app.mk_insert()));
     ui.on_sig_changed(|| with_app(|app| app.sig_changed()));
     ui.on_sig_accept(|| with_app(|app| app.sig_accept()));
     ui.on_sig_cancel(|| with_app(|app| app.sig_cancel()));

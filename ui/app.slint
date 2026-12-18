@@ -21,6 +21,14 @@ export struct PageView {
     hits: [Hit],
 }
 
+// 서명 창의 글자 하나: 글자, 앞 글자와 간격(px), 높낮이(px, 아래가 +), 크기 배수
+export struct MkLetter {
+    ch: string,
+    gap: float,
+    dy: float,
+    size: float,
+}
+
 export struct ThumbView {
     index: int,
     y: length,
@@ -205,6 +213,34 @@ component FieldLabel inherits Text {
     font-weight: 600;
 }
 
+// 서명 창의 작은 조절 막대 (이름표·값 위, 막대 아래)
+component MkSlider inherits Rectangle {
+    in property <string> label;
+    in property <string> shown;
+    in property <float> minimum;
+    in property <float> maximum;
+    in-out property <float> value;
+    in property <bool> enabled: true;
+    callback edited(float);
+    min-width: 90px;
+    opacity: root.enabled ? 1 : 0.35;
+    VerticalLayout {
+        HorizontalLayout {
+            Text { text: root.label; font-size: 11px; color: Theme.text-secondary; }
+            Text { text: root.enabled ? root.shown : "—"; font-size: 11px; horizontal-alignment: right; color: Theme.text-secondary; }
+        }
+        Slider {
+            enabled: root.enabled;
+            minimum: root.minimum;
+            maximum: root.maximum;
+            value <=> root.value;
+            changed(v) => {
+                root.edited(v);
+            }
+        }
+    }
+}
+
 component PillButton inherits Rectangle {
     in property <string> text;
     in property <bool> primary: true;
@@ -330,6 +366,19 @@ export component AppWindow inherits Window {
     in property <image> sig-preview;
     in property <bool> sig-existing: false;
     callback sig-open();
+    // 서명 창: 이름으로 손글씨 조각 사인 후보 고르기 또는 파일 불러오기
+    in-out property <bool> sign-open: false;
+    in-out property <string> mk-name;
+    // 손글씨 조각 사인: 미리보기, 못 만들 때 알림, 글자별 조절, 전체 기울기(도), 잉크(0 남색, 1 검정, 2 파랑)
+    in property <image> mk-preview;
+    in property <string> mk-msg;
+    in property <[MkLetter]> mk-letters;
+    in-out property <float> mk-tilt: 0;
+    in-out property <int> mk-ink: 0;
+    callback mk-changed();
+    // 글자 i의 kind(0 간격, 1 높이, 2 크기)를 v로. i가 -1이면 기울기·잉크가 바뀐 것
+    callback mk-adjust(int, int, float);
+    callback mk-insert();
     callback sig-changed();
     callback sig-accept();
     callback sig-cancel();
@@ -614,7 +663,7 @@ export component AppWindow inherits Window {
             }
             // 도구 한 글자 단축키 (한글 자판 상태의 같은 자리 글자도 받는다). 입력창·대화상자가 열려 있으면 쓰지 않는다
             if (root.has-doc && root.text-page == -1 && !event.modifiers.alt && !event.modifiers.meta
-                    && !root.export-open && !root.merge-open && !root.info-open && !root.update-open && !root.ask-password) {
+                    && !root.export-open && !root.sign-open && !root.merge-open && !root.info-open && !root.update-open && !root.ask-password) {
                 if (event.text == "m" || event.text == "M" || event.text == "ㅡ") {
                     root.set-tool(0);
                     return accept;
@@ -1011,7 +1060,8 @@ export component AppWindow inherits Window {
                         active: root.tool == 7;
                         clicked => {
                             root.set-tool(7);
-                            root.sig-open();
+                            root.sign-open = true;
+                            root.mk-changed();
                         }
                     }
 
@@ -2797,6 +2847,148 @@ export component AppWindow inherits Window {
                                 if (!root.update-busy) {
                                     root.update-start();
                                 }
+                            }
+                        }
+                    }
+                }
+
+                // ---------- 서명 창: 이름으로 만들기 / 파일 불러오기
+                if root.sign-open && root.has-doc: Sheet {
+                    title: "서명 넣기";
+                    sheet-width: 540px;
+
+                    LineEdit {
+                        placeholder-text: "이름 (예: 백도윤)";
+                        text <=> root.mk-name;
+                        edited => {
+                            root.mk-changed();
+                        }
+                        accepted => {
+                            root.mk-insert();
+                        }
+                        init => {
+                            self.focus();
+                        }
+                    }
+
+                    // 미리보기 (종이는 늘 흰색)
+                    Rectangle {
+                        height: 120px;
+                        border-radius: 8px;
+                        background: white;
+                        border-width: 1px;
+                        border-color: Theme.border-standard;
+                        Image {
+                            source: root.mk-preview;
+                            width: parent.width - 20px;
+                            height: parent.height - 16px;
+                            image-fit: contain;
+                        }
+                        if root.mk-msg != "" || root.mk-name == "": Text {
+                            text: root.mk-name == "" ? "이름을 쓰면 손글씨 사인이 여기에 나옵니다" : root.mk-msg;
+                            color: #6e6e73;
+                            font-size: 12px;
+                        }
+                    }
+
+                    for l[i] in root.mk-letters: HorizontalLayout {
+                        spacing: 10px;
+                        Text { text: l.ch; width: 28px; font-size: 18px; vertical-alignment: center; color: Theme.text-primary; }
+                        MkSlider {
+                            label: "앞 글자와 간격";
+                            enabled: i > 0;
+                            minimum: -200;
+                            maximum: 160;
+                            value: l.gap;
+                            shown: (self.value > 0 ? "+" : "") + Math.round(self.value);
+                            edited(v) => { root.mk-adjust(i, 0, Math.round(v)); }
+                        }
+                        MkSlider {
+                            label: "높이";
+                            minimum: -120;
+                            maximum: 120;
+                            value: l.dy;
+                            shown: self.value > 0.5 ? "아래 " + Math.round(self.value) : self.value < -0.5 ? "위 " + Math.round(-self.value) : "0";
+                            edited(v) => { root.mk-adjust(i, 1, Math.round(v)); }
+                        }
+                        MkSlider {
+                            label: "크기";
+                            minimum: 0.4;
+                            maximum: 1.6;
+                            value: l.size;
+                            shown: Math.round(self.value * 100) + "%";
+                            edited(v) => { root.mk-adjust(i, 2, v); }
+                        }
+                    }
+
+                    if root.mk-letters.length > 0: HorizontalLayout {
+                        spacing: 10px;
+                        Rectangle { width: 28px; }
+                        MkSlider {
+                            horizontal-stretch: 1;
+                            label: "전체 기울기";
+                            minimum: -25;
+                            maximum: 15;
+                            value <=> root.mk-tilt;
+                            shown: Math.round(self.value) + "°";
+                            edited(v) => {
+                                root.mk-tilt = Math.round(v);
+                                root.mk-adjust(-1, 0, 0);
+                            }
+                        }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            horizontal-stretch: 0;
+                            FieldLabel { text: "잉크"; vertical-alignment: center; }
+                            for c[k] in [#141e5a, #19191c, #1e46be]: Rectangle {
+                                width: 22px;
+                                height: 22px;
+                                y: (parent.height - self.height) / 2;
+                                border-radius: 11px;
+                                background: c;
+                                border-width: root.mk-ink == k ? 3px : 1px;
+                                border-color: root.mk-ink == k ? Theme.accent : Theme.border-standard;
+                                TouchArea {
+                                    clicked => {
+                                        root.mk-ink = k;
+                                        root.mk-adjust(-1, 0, 0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    Text {
+                        text: "본인 서명만 만들어 넣으세요. 다른 사람의 서명을 대신 만들어 넣으면 문서 위조가 될 수 있습니다.";
+                        color: Theme.text-secondary;
+                        font-size: 11px;
+                        wrap: word-wrap;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        PillButton {
+                            text: "파일에서 불러오기…";
+                            primary: false;
+                            clicked => {
+                                root.sign-open = false;
+                                root.sig-open();
+                            }
+                        }
+                        Rectangle { }
+                        PillButton {
+                            text: "취소";
+                            primary: false;
+                            clicked => {
+                                root.sign-open = false;
+                                keys.focus();
+                            }
+                        }
+                        PillButton {
+                            text: "넣기";
+                            opacity: root.mk-msg == "" && root.mk-name != "" ? 1 : 0.5;
+                            clicked => {
+                                root.mk-insert();
                             }
                         }
                     }

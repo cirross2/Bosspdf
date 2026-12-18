@@ -206,6 +206,14 @@ fn tick(run: &mut Run) {
                 run.settle_ticks = 0;
                 return;
             }
+            if std::env::var_os("BOSSPDF_MAKE_TEST").is_some() {
+                app.set_zoom(None);
+                app.goto_page(0);
+                run.step = 130;
+                run.step_started = Instant::now();
+                run.settle_ticks = 0;
+                return;
+            }
             if std::env::var_os("BOSSPDF_SIGN_TEST").is_some() {
                 app.set_zoom(None);
                 app.goto_page(0);
@@ -958,6 +966,52 @@ fn tick(run: &mut Run) {
         }
         110 => {
             run.report.push(format!("저장본3(SVG 더함): {}", signs_in(&format!("{}/sign3.pdf", run.dir))));
+            finish(run);
+            return;
+        }
+        // ---- 서명 창(BOSSPDF_MAKE_TEST=1): 안 되는 이름 알림 → 백도윤 미리보기 → 조절 → 넣기 → 저장
+        130 => {
+            ui.set_tool(7);
+            ui.set_sign_open(true);
+            ui.set_mk_name("홍".into());
+            app.mk_changed();
+            run.report.push(format!("한 글자: 알림 '{}'", ui.get_mk_msg()));
+            ui.set_mk_name("뷁똠".into());
+            app.mk_changed();
+            run.report.push(format!("안 그린 음절: 알림 '{}'", ui.get_mk_msg()));
+            app.mk_insert();
+            run.report.push(format!("못 만들 때 넣기: 창 그대로 {}", ui.get_sign_open()));
+            ui.set_mk_name("백도윤".into());
+            app.mk_changed();
+        }
+        131 => {
+            let shot = snapshot(run, "mk1_default");
+            let pv = ui.get_mk_preview().size();
+            run.report.push(format!("백도윤: 알림 '{}', 글자 줄 {}개, 미리보기 {}x{}, 화면 {shot}", ui.get_mk_msg(), ui.get_mk_letters().row_count(), pv.width, pv.height));
+            app.mk_adjust(1, 0, 60.0);
+            app.mk_adjust(2, 1, -40.0);
+            app.mk_adjust(2, 2, 1.2);
+            ui.set_mk_tilt(-10.0);
+            ui.set_mk_ink(2);
+            app.mk_adjust(-1, 0, 0.0);
+            let pv2 = ui.get_mk_preview().size();
+            run.report.push(format!("조절 뒤 미리보기 {}x{} (기본과 다르면 반영됨: {})", pv2.width, pv2.height, (pv2.width, pv2.height) != (pv.width, pv.height)));
+            // 같은 이름을 다시 쓰면 조절이 유지된다
+            app.mk_changed();
+            run.report.push(format!("같은 이름 다시: 미리보기 그대로 {}", ui.get_mk_preview().size() == pv2));
+        }
+        132 => {
+            let shot = snapshot(run, "mk2_adjusted");
+            run.report.push(format!("조절 화면 {shot}"));
+            app.mk_insert();
+            run.report.push(format!("넣기: 창 닫힘 {}, 놓는 중 {}", !ui.get_sign_open(), ui.get_sig_page() == 0));
+            press(&app, Key::Return);
+        }
+        133 => {
+            app.save(Some(format!("{}/made.pdf", run.dir)));
+        }
+        134 => {
+            run.report.push(format!("저장본: {}", signs_in(&format!("{}/made.pdf", run.dir))));
             finish(run);
             return;
         }
