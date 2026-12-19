@@ -241,6 +241,49 @@ component MkSlider inherits Rectangle {
     }
 }
 
+// 체크 표시 (engine.rs check_geometry와 같은 모양): 짧은 팔은 둥근 끝 선, 긴 팔은 끝으로 갈수록 가늘어진다
+component CheckMark inherits Rectangle {
+    in property <length> line-width;
+    in property <color> ink;
+    property <float> vw: max(1, self.width / 1px);
+    property <float> vh: max(1, self.height / 1px);
+    property <float> t: max(self.line-width / 1px, 0.12 * min(self.vw, self.vh));
+    property <float> x0: 0.10 * self.vw;
+    property <float> y0: 0.56 * self.vh;
+    property <float> x1: 0.36 * self.vw;
+    property <float> y1: 0.86 * self.vh;
+    property <float> x2: 0.92 * self.vw;
+    property <float> y2: 0.08 * self.vh;
+    property <float> len: max(0.001, Math.sqrt((self.x2 - self.x1) * (self.x2 - self.x1) + (self.y2 - self.y1) * (self.y2 - self.y1)));
+    property <float> nx: -(self.y2 - self.y1) / self.len;
+    property <float> ny: (self.x2 - self.x1) / self.len;
+    property <float> a: self.t / 2;
+    property <float> b: self.t * 0.15 / 2;
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: root.vw;
+        viewbox-height: root.vh;
+        commands: "M " + root.x0 + " " + root.y0 + " L " + root.x1 + " " + root.y1;
+        stroke: root.ink;
+        stroke-width: root.t * 1px; // 보기 상자가 1:1이라 px 그대로
+        stroke-line-cap: round;
+        fill: transparent;
+    }
+    Path {
+        width: 100%;
+        height: 100%;
+        viewbox-width: root.vw;
+        viewbox-height: root.vh;
+        commands: "M " + (root.x1 + root.nx * root.a) + " " + (root.y1 + root.ny * root.a)
+            + " L " + (root.x2 + root.nx * root.b) + " " + (root.y2 + root.ny * root.b)
+            + " L " + (root.x2 - root.nx * root.b) + " " + (root.y2 - root.ny * root.b)
+            + " L " + (root.x1 - root.nx * root.a) + " " + (root.y1 - root.ny * root.a) + " Z";
+        fill: root.ink;
+        stroke: transparent;
+    }
+}
+
 component PillButton inherits Rectangle {
     in property <string> text;
     in property <bool> primary: true;
@@ -566,7 +609,7 @@ export component AppWindow inherits Window {
     }
 
     // 떠 있는 글 상자의 내용을 넣고 닫는다 (다른 곳을 누르거나 도구를 바꿀 때)
-    function accept-editor() {
+    public function accept-editor() {
         if (root.text-page >= 0 && root.text-boxed) {
             root.text-accepted(root.text-page, root.text-x, root.text-y, root.text-w, root.text-h, root.text-current, false);
         }
@@ -1407,10 +1450,18 @@ export component AppWindow inherits Window {
                                             root.accept-editor();
                                             if (abs(self.mouse-x - self.pressed-x) < 5px && abs(self.mouse-y - self.pressed-y) < 5px) {
                                                 // 누르기만 했으면: 그 자리의 도형을 다시 열거나(Rust가 찾으면 바꿔 줌) 기본 크기로 만든다
-                                                root.text-x = min(self.mouse-x, max(0px, p.w - 120px));
-                                                root.text-y = min(self.mouse-y, max(0px, p.h - 80px));
-                                                root.text-w = min(120px, p.w);
-                                                root.text-h = min(80px, p.h);
+                                                if (root.shape-kind == 3) {
+                                                    // 체크: 누른 자리를 가운데로 18pt (고칠 체크가 없으면 Rust가 바로 넣는다)
+                                                    root.text-w = min(18 * root.zoom-px * 1px, p.w);
+                                                    root.text-h = root.text-w;
+                                                    root.text-x = max(0px, min(self.mouse-x - root.text-w / 2, p.w - root.text-w));
+                                                    root.text-y = max(0px, min(self.mouse-y - root.text-h / 2, p.h - root.text-h));
+                                                } else {
+                                                    root.text-x = min(self.mouse-x, max(0px, p.w - 120px));
+                                                    root.text-y = min(self.mouse-y, max(0px, p.h - 80px));
+                                                    root.text-w = min(120px, p.w);
+                                                    root.text-h = min(80px, p.h);
+                                                }
                                                 root.obj-shape = root.shape-kind;
                                                 root.text-boxed = true;
                                                 root.text-page = p.index;
@@ -1460,7 +1511,11 @@ export component AppWindow inherits Window {
                             border-width: 1px;
                             border-color: Theme.accent;
                             border-radius: root.shape-kind == 2 ? min(self.width, self.height) / 2 : 0px;
-                            background: root.fill-on ? root.fill-color.with-alpha(root.fill-alpha) : transparent;
+                            background: root.shape-kind != 3 && root.fill-on ? root.fill-color.with-alpha(root.fill-alpha) : transparent;
+                            if root.shape-kind == 3: CheckMark {
+                                line-width: root.line-pt * root.zoom-px * 1px;
+                                ink: root.line-on ? root.line-color : #000000;
+                            }
                         }
 
                         // 손글씨·형광펜 미리보기 (형광펜 투명도는 main.rs의 HIGHLIGHT_OPACITY와 같게)
@@ -1840,7 +1895,12 @@ export component AppWindow inherits Window {
                             property <float> vw: max(1, self.width / 1px);
                             property <float> vh: max(1, self.height / 1px);
 
-                            Path {
+                            if root.obj-shape == 3: CheckMark {
+                                line-width: root.line-pt * root.zoom-px * 1px;
+                                ink: root.line-on ? root.line-color : #000000;
+                            }
+
+                            if root.obj-shape != 3: Path {
                                 width: 100%;
                                 height: 100%;
                                 viewbox-width: parent.vw;
@@ -2411,7 +2471,7 @@ export component AppWindow inherits Window {
                         spacing: 5px;
 
                         // 도형 모양
-                        for k in (root.tool == 6 ? [{ id: 1, name: "사각형" }, { id: 2, name: "타원" }] : []): Rectangle {
+                        for k in (root.tool == 6 ? [{ id: 1, name: "사각형" }, { id: 2, name: "타원" }, { id: 3, name: "체크" }] : []): Rectangle {
                             width: kind-text.preferred-width + 18px;
                             border-radius: 7px;
                             background: root.shape-kind == k.id ? Theme.accent-tint : (kind-touch.has-hover ? Theme.hover : transparent);
@@ -2523,112 +2583,116 @@ export component AppWindow inherits Window {
                             }
                         }
 
-                        Rectangle {
-                            width: 1px;
+                        // 체크는 채우기를 쓰지 않으므로 채우기 칸을 숨긴다
+                        if !(root.tool == 6 && root.shape-kind == 3): HorizontalLayout {
+                            spacing: 5px;
                             Rectangle {
-                                height: 18px;
-                                background: Theme.border-standard;
+                                width: 1px;
+                                Rectangle {
+                                    height: 18px;
+                                    background: Theme.border-standard;
+                                }
                             }
-                        }
 
-                        Text {
-                            text: "채우기";
-                            vertical-alignment: center;
-                            color: Theme.text-secondary;
-                            font-size: 12px;
-                        }
-                        for c[i] in [#00000000, #FFFFFF, #FFD60A, #FF3B30, #007AFF, #34C759]: Rectangle {
-                            width: 24px;
-                            property <bool> on: i == 0 ? !root.fill-on : root.fill-on && root.fill-color == c;
-                            Rectangle {
-                                width: 18px;
-                                height: 18px;
-                                border-radius: 9px;
-                                background: i == 0 ? Theme.card-bg : c;
-                                border-width: i <= 1 ? 1px : 0px;
-                                border-color: Theme.border-standard;
+                            Text {
+                                text: "채우기";
+                                vertical-alignment: center;
+                                color: Theme.text-secondary;
+                                font-size: 12px;
                             }
-                            if i == 0: Path {
-                                width: 18px;
-                                height: 18px;
-                                viewbox-width: 18;
-                                viewbox-height: 18;
-                                commands: "M 4 14 L 14 4";
-                                stroke: #FF3B30;
-                                stroke-width: 1.5px;
-                            }
-                            Rectangle {
-                                visible: parent.on;
+                            for c[i] in [#00000000, #FFFFFF, #FFD60A, #FF3B30, #007AFF, #34C759]: Rectangle {
                                 width: 24px;
-                                height: 24px;
-                                border-radius: 12px;
-                                border-width: 2px;
-                                border-color: Theme.accent;
-                            }
-                            TouchArea {
-                                clicked => {
-                                    if (i == 0) {
-                                        root.fill-on = false;
-                                    } else {
-                                        root.fill-on = true;
-                                        root.fill-color = c;
+                                property <bool> on: i == 0 ? !root.fill-on : root.fill-on && root.fill-color == c;
+                                Rectangle {
+                                    width: 18px;
+                                    height: 18px;
+                                    border-radius: 9px;
+                                    background: i == 0 ? Theme.card-bg : c;
+                                    border-width: i <= 1 ? 1px : 0px;
+                                    border-color: Theme.border-standard;
+                                }
+                                if i == 0: Path {
+                                    width: 18px;
+                                    height: 18px;
+                                    viewbox-width: 18;
+                                    viewbox-height: 18;
+                                    commands: "M 4 14 L 14 4";
+                                    stroke: #FF3B30;
+                                    stroke-width: 1.5px;
+                                }
+                                Rectangle {
+                                    visible: parent.on;
+                                    width: 24px;
+                                    height: 24px;
+                                    border-radius: 12px;
+                                    border-width: 2px;
+                                    border-color: Theme.accent;
+                                }
+                                TouchArea {
+                                    clicked => {
+                                        if (i == 0) {
+                                            root.fill-on = false;
+                                        } else {
+                                            root.fill-on = true;
+                                            root.fill-color = c;
+                                        }
                                     }
                                 }
                             }
-                        }
-                        // 채우기 투명도 (0~95%)
-                        Text {
-                            text: "투명도";
-                            vertical-alignment: center;
-                            color: Theme.text-secondary;
-                            font-size: 12px;
-                        }
-                        alpha-track := Rectangle {
-                            width: 96px;
-                            property <float> t: 1 - root.fill-alpha;
-                            Rectangle {
-                                height: 4px;
-                                border-radius: 2px;
-                                background: Theme.border-standard;
+                            // 채우기 투명도 (0~95%)
+                            Text {
+                                text: "투명도";
+                                vertical-alignment: center;
+                                color: Theme.text-secondary;
+                                font-size: 12px;
                             }
-                            Rectangle {
-                                x: 0px;
-                                height: 4px;
-                                width: parent.width * parent.t / 0.95;
-                                border-radius: 2px;
-                                background: Theme.accent;
-                            }
-                            Rectangle {
-                                x: (parent.width - 14px) * parent.t / 0.95;
-                                width: 14px;
-                                height: 14px;
-                                border-radius: 7px;
-                                background: white;
-                                drop-shadow-blur: 3px;
-                                drop-shadow-color: #00000050;
-                            }
-                            alpha-touch := TouchArea {
-                                function set-at(x: length) {
-                                    root.fill-alpha = 1 - Math.round(max(0, min(0.95, x / self.width * 0.95)) * 20) / 20;
+                            alpha-track := Rectangle {
+                                width: 96px;
+                                property <float> t: 1 - root.fill-alpha;
+                                Rectangle {
+                                    height: 4px;
+                                    border-radius: 2px;
+                                    background: Theme.border-standard;
                                 }
-                                pointer-event(e) => {
-                                    if (e.kind == PointerEventKind.down) {
-                                        self.set-at(self.mouse-x);
+                                Rectangle {
+                                    x: 0px;
+                                    height: 4px;
+                                    width: parent.width * parent.t / 0.95;
+                                    border-radius: 2px;
+                                    background: Theme.accent;
+                                }
+                                Rectangle {
+                                    x: (parent.width - 14px) * parent.t / 0.95;
+                                    width: 14px;
+                                    height: 14px;
+                                    border-radius: 7px;
+                                    background: white;
+                                    drop-shadow-blur: 3px;
+                                    drop-shadow-color: #00000050;
+                                }
+                                alpha-touch := TouchArea {
+                                    function set-at(x: length) {
+                                        root.fill-alpha = 1 - Math.round(max(0, min(0.95, x / self.width * 0.95)) * 20) / 20;
+                                    }
+                                    pointer-event(e) => {
+                                        if (e.kind == PointerEventKind.down) {
+                                            self.set-at(self.mouse-x);
+                                        }
+                                    }
+                                    moved => {
+                                        if (self.pressed) {
+                                            self.set-at(self.mouse-x);
+                                        }
                                     }
                                 }
-                                moved => {
-                                    if (self.pressed) {
-                                        self.set-at(self.mouse-x);
-                                    }
-                                }
                             }
-                        }
-                        Text {
-                            text: Math.round((1 - root.fill-alpha) * 100) + "%";
-                            vertical-alignment: center;
-                            min-width: 34px;
-                            color: Theme.text-primary;
-                            font-size: 12px;
+                            Text {
+                                text: Math.round((1 - root.fill-alpha) * 100) + "%";
+                                vertical-alignment: center;
+                                min-width: 34px;
+                                color: Theme.text-primary;
+                                font-size: 12px;
+                            }
                         }
                     }
                 }

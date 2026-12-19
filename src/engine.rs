@@ -65,7 +65,7 @@ pub struct TextObject {
 }
 
 /// 글 상자의 테두리·채우기, 또는 도형. shape가 0이면 글 상자(테두리는 글 둘레에 pad()만큼 띄워 그린다),
-/// 1이면 사각형, 2면 타원(rect 그대로, 글 없음). 색은 0~1 RGB.
+/// 1이면 사각형, 2면 타원, 3이면 체크 표시(rect 그대로, 글 없음). 색은 0~1 RGB.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BoxStyle {
     pub shape: u8,
@@ -93,6 +93,29 @@ impl BoxStyle {
             0.0
         }
     }
+}
+
+/// 체크 표시 모양 (ui/app.slint 체크 미리보기와 같은 계산): 왼쪽 끝 p0 → 꺾이는 곳 p1 → 오른쪽 위 p2.
+/// 굵기는 선 굵기와 상자 짧은 변의 12% 중 큰 쪽, 긴 팔은 p2에서 그 15%까지 가늘어진다.
+pub struct CheckGeometry {
+    pub p0: (f32, f32),
+    pub p1: (f32, f32),
+    pub thick: f32,
+    /// 긴 팔(가늘어지는 꼬리)의 네 꼭짓점
+    pub tail: [(f32, f32); 4],
+}
+
+pub fn check_geometry(rect: [f32; 4], line_width: f32) -> CheckGeometry {
+    let (w, h) = ((rect[2] - rect[0]).max(1.0), (rect[3] - rect[1]).max(1.0));
+    let at = |fx: f32, fy: f32| (rect[0] + fx * w, rect[1] + fy * h);
+    let (p0, p1, p2) = (at(0.10, 0.56), at(0.36, 0.86), at(0.92, 0.08));
+    let thick = line_width.max(0.12 * w.min(h));
+    let (dx, dy) = (p2.0 - p1.0, p2.1 - p1.1);
+    let len = (dx * dx + dy * dy).sqrt().max(1e-3);
+    let (nx, ny) = (-dy / len, dx / len);
+    let (a, b) = (thick / 2.0, thick * 0.15 / 2.0);
+    let tail = [(p1.0 + nx * a, p1.1 + ny * a), (p2.0 + nx * b, p2.1 + ny * b), (p2.0 - nx * b, p2.1 - ny * b), (p1.0 - nx * a, p1.1 - ny * a)];
+    CheckGeometry { p0, p1, thick, tail }
 }
 
 /// 테두리·채우기가 있는 글 상자에서 글과 테두리 사이 여백(pt)
@@ -930,7 +953,19 @@ fn draw_textbox(doc: &mut PdfDocument, page: &mut mupdf::pdf::PdfPage, op: &Edit
         [rect[0], rect[1], rect[0] + width, rect[1] + (TALL - unused).max(rect[3] - rect[1])]
     };
     // 테두리·채우기(글보다 먼저 그려지므로 글이 위에 보인다: Shape는 그림 다음에 글을 쓴다)
-    if boxed.framed() {
+    if boxed.shape == 3 {
+        // 체크 표시: 짧은 팔은 둥근 끝 선, 긴 팔은 끝으로 갈수록 가늘어지는 채운 사각형. 색은 외곽선 색(없으면 검정)
+        let c = boxed.line.unwrap_or([0.0, 0.0, 0.0]);
+        let col = Some(PdfColor::rgb(c[0], c[1], c[2]));
+        let ck = check_geometry(*rect, boxed.line_width);
+        let pt = |p: (f32, f32)| Point::new(p.0, p.1);
+        shape.draw_line(pt(ck.p0), pt(ck.p1))?.finish(&FinishOptions { color: col.clone(), width: ck.thick, ..Default::default() })?;
+        // 둥근 끝·꺾이는 곳은 원으로 채운다(선 끝 모양 설정이 저장본에서 빠지는 일이 있어서)
+        for c in [ck.p0, ck.p1] {
+            shape.draw_circle(pt(c), ck.thick / 2.0)?.finish(&FinishOptions { color: None, fill: col.clone(), ..Default::default() })?;
+        }
+        shape.draw_polyline(&ck.tail.map(pt))?.finish(&FinishOptions { color: None, fill: col, close_path: true, ..Default::default() })?;
+    } else if boxed.framed() {
         let pad = boxed.pad();
         let frame = Rect::new(drawn[0] - pad, drawn[1] - pad, drawn[2] + pad, drawn[3] + pad);
         if boxed.shape == 2 {
@@ -1141,7 +1176,7 @@ fn parse_text_mark(hex: &[u8], index: usize) -> Option<TextObject> {
         bold: v.get("bold").and_then(|b| b.as_bool()).unwrap_or(false),
         // 2.0.3이 넣은 글 상자에는 아래 값이 없다(테두리·채우기 없는 글 상자)
         boxed: BoxStyle {
-            shape: v.get("shape").and_then(|s| s.as_u64()).unwrap_or(0).min(2) as u8,
+            shape: v.get("shape").and_then(|s| s.as_u64()).unwrap_or(0).min(3) as u8,
             line: nums("line").filter(|c| c.len() == 3).map(|c| [c[0], c[1], c[2]]),
             line_width: v.get("lw").and_then(|n| n.as_f64()).unwrap_or(1.0) as f32,
             fill: nums("fill").filter(|c| c.len() == 3).map(|c| [c[0], c[1], c[2]]),

@@ -29,7 +29,7 @@ use slint::{ComponentHandle, Image, Model, ModelRc, VecModel};
 fn box_style(ui: &AppWindow) -> BoxStyle {
     let rgb = |c: slint::Color| [c.red() as f32 / 255.0, c.green() as f32 / 255.0, c.blue() as f32 / 255.0];
     BoxStyle {
-        shape: ui.get_obj_shape().clamp(0, 2) as u8,
+        shape: ui.get_obj_shape().clamp(0, 3) as u8,
         line: ui.get_line_on().then(|| rgb(ui.get_line_color())),
         line_width: ui.get_line_pt().clamp(0.25, 24.0),
         fill: ui.get_fill_on().then(|| rgb(ui.get_fill_color())),
@@ -1092,7 +1092,13 @@ impl App {
     /// 누른 자리에 글 상자가 있으면: 입력창을 그 글 상자 자리·크기·서식·내용으로 바꾸고, 쪽에서는 그 글 상자를 뺀다(넣을 때 다시 그린다)
     fn on_text_object_found(&self, doc_id: u64, page: usize, object: Option<TextObject>) {
         let Some(ui) = self.ui() else { return };
-        let Some(object) = object else { return };
+        let Some(object) = object else {
+            // 체크는 한 번 눌러 바로 넣는다: 누른 자리에 고칠 체크가 없으면 기본 크기 그대로 넣고 닫는다
+            if doc_id == self.st.borrow().doc_id && ui.get_tool() == 6 && ui.get_obj_shape() == 3 && ui.get_text_page() == page as i32 && ui.get_text_boxed() && self.st.borrow().text_object.is_none() {
+                ui.invoke_accept_editor();
+            }
+            return;
+        };
         let zoom = {
             let st = self.st.borrow();
             if doc_id != st.doc_id {

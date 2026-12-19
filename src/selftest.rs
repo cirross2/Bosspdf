@@ -189,6 +189,14 @@ fn tick(run: &mut Run) {
                 run.settle_ticks = 0;
                 return;
             }
+            if std::env::var_os("BOSSPDF_CHECK_TEST").is_some() {
+                app.set_zoom(None);
+                app.goto_page(0);
+                run.step = 140;
+                run.step_started = Instant::now();
+                run.settle_ticks = 0;
+                return;
+            }
             if std::env::var_os("BOSSPDF_SHAPE_TEST").is_some() {
                 app.set_zoom(None);
                 app.goto_page(0);
@@ -323,6 +331,63 @@ fn tick(run: &mut Run) {
         68 => {
             run.report.push(format!("Esc 뒤 저장본: {}", text_objects_in(&format!("{}/textbox_esc.pdf", run.dir))));
             let shot = snapshot(run, "tb5_after_esc");
+            run.report.push(format!("화면: {shot}"));
+            finish(run);
+            return;
+        }
+        // ---- 체크 표시(BOSSPDF_CHECK_TEST=1): 한 번 눌러 바로 넣기 ×2(검정·빨강) → 끌어서 크게 → 다시 눌러 고치기 → 저장
+        140 => {
+            ui.set_tool(6);
+            ui.set_shape_kind(3);
+            ui.set_line_on(true);
+            ui.set_line_color(slint::Color::from_rgb_u8(0, 0, 0));
+            ui.set_line_pt(1.5);
+            ui.set_fill_on(false);
+            if let Some(p) = page_point(&app, 0, 0.30, 0.30) {
+                mouse_drag(&app, &[p, p]);
+            }
+        }
+        141 => {
+            run.report.push(format!("한 번 누름(검정): 바로 들어가 상자 닫힘 {}", ui.get_text_page() == -1));
+            ui.set_line_color(slint::Color::from_rgb_u8(255, 59, 48));
+            if let Some(p) = page_point(&app, 0, 0.45, 0.30) {
+                mouse_drag(&app, &[p, p]);
+            }
+        }
+        142 => {
+            run.report.push(format!("한 번 누름(빨강): 상자 닫힘 {}", ui.get_text_page() == -1));
+            ui.set_line_color(slint::Color::from_rgb_u8(0, 122, 255));
+            if let (Some(a), Some(b)) = (page_point(&app, 0, 0.30, 0.45), page_point(&app, 0, 0.42, 0.53)) {
+                mouse_drag(&app, &[a, LogicalPosition::new((a.x + b.x) / 2.0, (a.y + b.y) / 2.0), b]);
+            }
+            run.report.push(format!("끌어서 그리기(파랑): 상자 열림 {} 모양 {} 크기 {:.0}x{:.0}", ui.get_text_page() == 0, ui.get_obj_shape(), ui.get_text_w(), ui.get_text_h()));
+        }
+        143 => {
+            let shot = snapshot(run, "ck1_drawing");
+            run.report.push(format!("그리는 중 화면: {shot}"));
+            press(&app, Key::Return);
+        }
+        144 => {
+            // 처음 넣은 체크를 다시 누르면 새로 넣지 않고 고치기로 열린다
+            if let Some(p) = page_point(&app, 0, 0.30, 0.30) {
+                mouse_drag(&app, &[p, p]);
+            }
+        }
+        145 => {
+            run.report.push(format!("다시 누름: 모양 {} 고치는 중 {:?}, 선 굵기 {:.1}", ui.get_obj_shape(), app.st.borrow().text_object, ui.get_line_pt()));
+            let shot = snapshot(run, "ck2_reopened");
+            run.report.push(format!("화면: {shot}"));
+            press(&app, Key::Return);
+        }
+        146 => {
+            ui.set_tool(0);
+            app.save(Some(format!("{}/checks.pdf", run.dir)));
+        }
+        147 => {
+            let saved = mupdf::pdf::PdfDocument::open(&format!("{}/checks.pdf", run.dir)).map(|d| crate::engine::text_objects(&d, 0)).unwrap_or_default();
+            let checks: Vec<String> = saved.iter().filter(|o| o.boxed.shape == 3).map(|o| format!("{:.0}x{:.0}pt 색 {:?}", o.rect[2] - o.rect[0], o.rect[3] - o.rect[1], o.boxed.line)).collect();
+            run.report.push(format!("저장본 체크 {}개: {checks:?}", checks.len()));
+            let shot = snapshot(run, "ck3_saved");
             run.report.push(format!("화면: {shot}"));
             finish(run);
             return;
