@@ -4,6 +4,7 @@
 
 mod engine;
 mod fonts;
+mod markdown;
 mod ocr;
 mod output;
 mod print;
@@ -241,7 +242,7 @@ impl App {
         if !self.confirm_discard("다른 문서를 열까요?") {
             return;
         }
-        let picked = rfd::FileDialog::new().add_filter("PDF 문서", &["pdf"]).set_title("PDF 열기").pick_file();
+        let picked = rfd::FileDialog::new().add_filter("PDF·MD 문서", &["pdf", "md", "markdown"]).add_filter("PDF 문서", &["pdf"]).add_filter("MD 문서", &["md", "markdown"]).set_title("문서 열기").pick_file();
         if let Some(path) = picked {
             self.open_path(path.to_string_lossy().into_owned(), None);
         }
@@ -1438,6 +1439,11 @@ impl App {
 
     /// path가 None이면 열어 둔 파일에 저장
     pub fn save(&self, path: Option<String>) {
+        // MD에서 연 문서는 제자리 저장 대신 .pdf 이름을 묻는다
+        if path.is_none() && markdown::is_markdown(&self.st.borrow().path) {
+            self.save_as();
+            return;
+        }
         self.sig_accept();
         self.save_with(path, false);
     }
@@ -1489,6 +1495,7 @@ impl App {
             dialog = dialog.set_directory(dir);
         }
         if let Some(name) = current.file_name() {
+            let name = if markdown::is_markdown(&name.to_string_lossy()) { current.with_extension("pdf").file_name().unwrap_or(name).to_os_string() } else { name.to_os_string() };
             dialog = dialog.set_file_name(name.to_string_lossy());
         }
         if let Some(path) = dialog.save_file() {
@@ -2330,7 +2337,7 @@ fn main() -> Result<(), slint::PlatformError> {
         }
         None => args,
     };
-    let pdf_arg = args.iter().find(|a| a.to_lowercase().ends_with(".pdf")).cloned();
+    let pdf_arg = args.iter().find(|a| a.to_lowercase().ends_with(".pdf") || markdown::is_markdown(a)).cloned();
     // 같은 문서를 이미 열어 둔 창이 있으면 그 창을 앞으로 가져오고 끝낸다
     if let Some(path) = &pdf_arg {
         if selftest_dir.is_none() && !has_merge && shell::activate_existing(path) {

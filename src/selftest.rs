@@ -27,6 +27,8 @@ struct Run {
     step_started: Instant,
     settle_ticks: u32,
     report: Vec<String>,
+    /// MD 시험: 원본 .md 내용 요약값(덮어쓰지 않았는지 보려고)
+    md_hash: u64,
 }
 
 pub fn start(app: Rc<App>, dir: String, query: String) -> Timer {
@@ -40,6 +42,7 @@ pub fn start(app: Rc<App>, dir: String, query: String) -> Timer {
         step_started: Instant::now(),
         settle_ticks: 0,
         report: Vec::new(),
+        md_hash: 0,
     });
     let timer = Timer::default();
     timer.start(TimerMode::Repeated, Duration::from_millis(50), move || tick(&mut run.borrow_mut()));
@@ -189,6 +192,14 @@ fn tick(run: &mut Run) {
                 run.settle_ticks = 0;
                 return;
             }
+            if std::env::var_os("BOSSPDF_MD_TEST").is_some() {
+                app.set_zoom(None);
+                app.goto_page(0);
+                run.step = 150;
+                run.step_started = Instant::now();
+                run.settle_ticks = 0;
+                return;
+            }
             if std::env::var_os("BOSSPDF_CHECK_TEST").is_some() {
                 app.set_zoom(None);
                 app.goto_page(0);
@@ -331,6 +342,50 @@ fn tick(run: &mut Run) {
         68 => {
             run.report.push(format!("Esc 뒤 저장본: {}", text_objects_in(&format!("{}/textbox_esc.pdf", run.dir))));
             let shot = snapshot(run, "tb5_after_esc");
+            run.report.push(format!("화면: {shot}"));
+            finish(run);
+            return;
+        }
+        // ---- MD 문서(BOSSPDF_MD_TEST=1, .md 파일로 시작): 쪽 확인 → 체크 표시 → .md 위 저장 거절 → PDF로 저장 → 쪽 그림 내보내기
+        150 => {
+            let path = app.st.borrow().path.clone();
+            run.report.push(format!("MD 열기: {} 쪽 {}개", path.rsplit(['/', '\\']).next().unwrap_or(""), app.st.borrow().sizes.len()));
+            let md_before = std::fs::read(&path).unwrap_or_default();
+            run.md_hash = md_before.len() as u64 + md_before.iter().map(|&b| b as u64).sum::<u64>();
+            let shot = snapshot(run, "md1_open");
+            run.report.push(format!("화면: {shot}"));
+            ui.set_tool(6);
+            ui.set_shape_kind(3);
+            ui.set_line_on(true);
+            ui.set_line_color(slint::Color::from_rgb_u8(255, 59, 48));
+            if let Some(p) = page_point(&app, 0, 0.5, 0.2) {
+                mouse_drag(&app, &[p, p]);
+            }
+        }
+        151 => {
+            ui.set_tool(0);
+            let path = app.st.borrow().path.clone();
+            app.save(Some(path)); // .md 위에 저장 → 엔진이 거절해야 한다
+        }
+        152 => {
+            let path = app.st.borrow().path.clone();
+            let now = std::fs::read(&path).unwrap_or_default();
+            let hash = now.len() as u64 + now.iter().map(|&b| b as u64).sum::<u64>();
+            run.report.push(format!(".md 위 저장 시도: 원본 그대로 {}, 저장됨 {:?}", hash == run.md_hash, app.st.borrow().last_saved));
+            app.save(Some(format!("{}/from_md.pdf", run.dir)));
+        }
+        153 => {
+            let out = format!("{}/from_md.pdf", run.dir);
+            let saved = mupdf::pdf::PdfDocument::open(&out).ok();
+            let pages = saved.as_ref().and_then(|d| d.page_count().ok()).unwrap_or(0);
+            let checks = saved.as_ref().map(|d| crate::engine::text_objects(d, 0).iter().filter(|o| o.boxed.shape == 3).count()).unwrap_or(0);
+            run.report.push(format!("PDF로 저장: 쪽 {pages}개, 1쪽 체크 {checks}개, 지금 경로 {}", app.st.borrow().path.rsplit(['/', '\\']).next().unwrap_or("")));
+            app.export_with(vec![0], crate::output::ExportKind::Images { dir: format!("{}/md_images", run.dir), prefix: "쪽".into(), jpg: false, dpi: 80 });
+        }
+        154 => {
+            let files: Vec<String> = std::fs::read_dir(format!("{}/md_images", run.dir)).map(|r| r.filter_map(|e| e.ok()).map(|e| e.file_name().to_string_lossy().into_owned()).collect()).unwrap_or_default();
+            run.report.push(format!("쪽 그림 내보내기: {files:?}"));
+            let shot = snapshot(run, "md2_saved");
             run.report.push(format!("화면: {shot}"));
             finish(run);
             return;

@@ -1,6 +1,6 @@
 [package]
 name = "bosspdf"
-version = "2.0.8"
+version = "2.0.9"
 edition = "2021"
 description = "BossPDF - PDF viewer and editor"
 
@@ -12,7 +12,8 @@ path = "src/main.rs"
 [dependencies]
 # PDF 엔진: 파이썬 버전(PyMuPDF)과 같은 MuPDF. 뷰어에 필요 없는 형식(epub/xps/svg/js/OCR)은 빼서 용량을 줄임
 # system-fonts(font-kit)는 글꼴 탐색이 느려서 끄고 src/fonts.rs의 자체 로더를 사용
-mupdf = { version = "0.8.0", default-features = false, features = ["base14-fonts"] }
+mupdf = { version = "0.8.0", default-features = false, features = ["base14-fonts", "html"] }
+pulldown-cmark = { version = "0.13", default-features = false, features = ["html"] }
 # 화면: 기본은 GPU(femtovg). 큰 화면 스크롤이 소프트웨어 방식보다 훨씬 부드럽다.
 # 소프트웨어 방식은 GPU를 못 쓰는 환경용 예비 (환경 변수 SLINT_BACKEND=winit-software)
 slint = { version = "1.18.1", default-features = false, features = ["std", "compat-1-2", "backend-winit", "renderer-femtovg", "renderer-software", "raw-window-handle-06", "unstable-winit-030"] }

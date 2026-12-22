@@ -416,10 +416,12 @@ impl<F: Fn(Evt)> Worker<F> {
         self.ocr_cache.clear();
 
         crate::trace::mark("엔진: 열기 시작");
-        let mut doc = match PdfDocument::open(path.as_str()) {
+        // MD 파일은 A4 쪽의 PDF로 바꿔 연다(원래 .md는 그대로)
+        let opened = if crate::markdown::is_markdown(&path) { crate::markdown::open_as_pdf(&path) } else { PdfDocument::open(path.as_str()).map_err(|e| e.to_string()) };
+        let mut doc = match opened {
             Ok(d) => d,
             Err(e) => {
-                (self.emit)(Evt::OpenFailed { doc_id, message: e.to_string() });
+                (self.emit)(Evt::OpenFailed { doc_id, message: e });
                 return;
             }
         };
@@ -799,6 +801,9 @@ impl<F: Fn(Evt)> Worker<F> {
     }
 
     fn save_to(&mut self, path: &str, remove_password: bool, bake: bool) -> Result<(), String> {
+        if crate::markdown::is_markdown(path) {
+            return Err("MD 파일 위에는 PDF를 저장하지 않습니다. 다른 이름(.pdf)으로 저장해 주세요".into()); // 원본 MD를 지키려고
+        }
         // 다른 앱·기기에서 단 주석(형광펜·펜·도장 등)을 쪽 내용으로 그려 넣는다. 링크와 입력 양식은 그대로 둔다.
         if bake {
             if let Some(doc) = self.doc.as_mut().filter(|d| has_markup(d)) {

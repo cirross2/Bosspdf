@@ -5,6 +5,7 @@
 #  2. MSVC의 C 헤더에 없는 max_align_t 정의 추가
 #  3. 글꼴 부분 포함 함수 pdf_subset_fonts를 쓸 수 있게 래퍼와 메서드 추가
 #     (원본 패키지는 문서 포인터를 비공개로 두어 직접 호출할 수 없음)
+#  4. convert_to_pdf 래퍼가 쪽마다 포인터를 비우게 함 (MD → PDF 여러 쪽)
 #
 # 사용: . .\env.ps1 ; cargo fetch ; .\scripts\vendor-mupdf.ps1
 # 다시 만들려면 vendor 폴더를 지우고 실행한다.
@@ -53,6 +54,15 @@ void mupdf_pdf_subset_fonts(fz_context *ctx, pdf_document *pdf, mupdf_error_t **
     TRY_CATCH_VOID(pdf_subset_fonts(ctx, pdf, 0, NULL));
 }
 '@, $utf8)
+    # 4. convert_to_pdf가 쪽마다 버린 포인터를 다시 쓰지 않게 비움 (안 하면 여러 쪽이 한 쪽에 겹침, MD 열기에 필요)
+    $doc = "$sys\wrapper\document.c"
+    $text = [IO.File]::ReadAllText($doc).Replace("`r`n", "`n")
+    $fixed = $text.Replace("    fz_page *page;`n", "    fz_page *page = NULL;`n").Replace(
+        "            fz_drop_page(ctx, page);`n",
+        "            fz_drop_page(ctx, page);`n            /* BossPDF patch: reset so the next page gets fresh resources/contents instead of appending to the dropped ones */`n            resources = NULL;`n            contents = NULL;`n            dev = NULL;`n            page = NULL;`n")
+    if ($fixed -eq $text) { throw "document.c convert_to_pdf 패치 자리를 찾지 못했습니다" }
+    [IO.File]::WriteAllText($doc, $fixed, $utf8)
+
     Write-Host "vendor\mupdf-sys 준비 완료 (고친 C 파일 ${count}개)"
 }
 
