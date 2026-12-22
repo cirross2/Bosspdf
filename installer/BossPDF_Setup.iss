@@ -49,6 +49,7 @@ Type: filesandordirs; Name: "{app}\_internal"
 [Files]
 Source: "..\target\release\BossPDF.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\assets\pdf_doc_icon.ico"; DestDir: "{app}\resources"; Flags: ignoreversion
+Source: "..\assets\md_doc_icon.ico"; DestDir: "{app}\resources"; Flags: ignoreversion
 Source: "..\assets\app_icon.ico"; DestDir: "{app}\resources"; Flags: ignoreversion
 Source: "..\assets\BossPDF_Security_Certificate.cer"; DestDir: "{app}\resources"; Flags: ignoreversion
 
@@ -110,13 +111,23 @@ Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\BossPDF.
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\BossPDF.MergePdfs"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\shell\BossPDF.MergePdfs\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" --merge ""%1"""
 
-; 2. PDF 문서 아이콘과 연결 프로그램 등록
+; 2. PDF·MD 문서 아이콘과 연결 프로그램 등록
 Root: HKCU; Subkey: "Software\Classes\BossPDF.Document"; ValueType: string; ValueName: ""; ValueData: "BossPDF PDF 문서"; Flags: uninsdeletekey
 Root: HKCU; Subkey: "Software\Classes\BossPDF.Document\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\resources\pdf_doc_icon.ico"""
 Root: HKCU; Subkey: "Software\Classes\BossPDF.Document\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
 
+Root: HKCU; Subkey: "Software\Classes\BossPDF.Markdown"; ValueType: string; ValueName: ""; ValueData: "BossPDF MD 문서"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\BossPDF.Markdown\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\resources\md_doc_icon.ico"""
+Root: HKCU; Subkey: "Software\Classes\BossPDF.Markdown\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
+
+; 연결 프로그램에서 BossPDF를 고르면 위의 문서 종류(아이콘)로 이어지게 한다
+Root: HKCU; Subkey: "Software\Classes\.pdf\OpenWithProgids"; ValueType: string; ValueName: "BossPDF.Document"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.md\OpenWithProgids"; ValueType: string; ValueName: "BossPDF.Markdown"; ValueData: ""; Flags: uninsdeletevalue
+Root: HKCU; Subkey: "Software\Classes\.markdown\OpenWithProgids"; ValueType: string; ValueName: "BossPDF.Markdown"; ValueData: ""; Flags: uninsdeletevalue
+
 Root: HKCU; Subkey: "Software\Classes\Applications\{#MyAppExeName}"; Flags: uninsdeletekey
-Root: HKCU; Subkey: "Software\Classes\Applications\{#MyAppExeName}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\resources\pdf_doc_icon.ico"""
+; 이 아이콘은 확장자를 가리지 않는다. .md만 이 키로 연결된 PC에서는 MD 아이콘을 쓴다
+Root: HKCU; Subkey: "Software\Classes\Applications\{#MyAppExeName}\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\resources\{code:AppDocIcon}"""
 Root: HKCU; Subkey: "Software\Classes\Applications\{#MyAppExeName}\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExeName}"" ""%1"""
 
 Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: """{app}\resources\pdf_doc_icon.ico"""; Flags: uninsdeletevalue
@@ -124,3 +135,20 @@ Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.pdf\DefaultIcon"; 
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "BossPDF 지금 실행하기"; Flags: postinstall nowait skipifsilent
+
+[Code]
+function OpensViaExe(Ext: String): Boolean;
+var
+  ProgId: String;
+begin
+  Result := RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Explorer\FileExts\' + Ext + '\UserChoice', 'ProgId', ProgId)
+    and (CompareText(ProgId, 'Applications\{#MyAppExeName}') = 0);
+end;
+
+function AppDocIcon(Param: String): String;
+begin
+  if (OpensViaExe('.md') or OpensViaExe('.markdown')) and not OpensViaExe('.pdf') then
+    Result := 'md_doc_icon.ico'
+  else
+    Result := 'pdf_doc_icon.ico';
+end;
