@@ -587,6 +587,10 @@ export component AppWindow inherits Window {
         search-input.select-all();
     }
 
+    public function focus-keys() {
+        keys.focus();
+    }
+
     function close-search() {
         root.search-visible = false;
         root.search-closed();
@@ -630,13 +634,23 @@ export component AppWindow inherits Window {
     forward-focus: keys;
 
     keys := FocusScope {
-        key-pressed(event) => {
-            if (event.modifiers.control) {
-                if (event.text == "o") {
+        init => {
+            self.focus();
+        }
+        // 입력창(검색창·쪽 번호 등)에 포커스가 있어도 먼저 잡아야 하는 전역 단축키
+        capture-key-pressed(event) => {
+            if (event.modifiers.control && !event.modifiers.alt && !event.modifiers.meta) {
+                if (event.text == "f" || event.text == "F" || event.text == "ㄹ" || event.text == "\u{0006}") {
+                    if (root.has-doc && !root.export-open && !root.sign-open && !root.merge-open && !root.info-open && !root.update-open && !root.ask-password) {
+                        root.open-search();
+                    }
+                    return accept;
+                }
+                if (event.text == "o" || event.text == "O" || event.text == "ㅐ" || event.text == "\u{000f}") {
                     root.open-clicked();
                     return accept;
                 }
-                if (event.text == "s" || event.text == "S") {
+                if (event.text == "s" || event.text == "S" || event.text == "ㄴ" || event.text == "\u{0013}") {
                     if (root.has-doc) {
                         if (event.modifiers.shift) {
                             root.save-as();
@@ -646,27 +660,15 @@ export component AppWindow inherits Window {
                     }
                     return accept;
                 }
-                if (event.text == "p") {
+                if (event.text == "p" || event.text == "P" || event.text == "ㅔ" || event.text == "\u{0010}") {
                     if (root.has-doc) {
                         root.print();
                     }
                     return accept;
                 }
-                if (event.text == "e") {
+                if (event.text == "e" || event.text == "E" || event.text == "ㄷ" || event.text == "\u{0005}") {
                     if (root.has-doc) {
                         root.export-open = true;
-                    }
-                    return accept;
-                }
-                if (event.text == "z") {
-                    if (root.can-undo) {
-                        root.undo();
-                    }
-                    return accept;
-                }
-                if (event.text == "f") {
-                    if (root.has-doc) {
-                        root.open-search();
                     }
                     return accept;
                 }
@@ -686,12 +688,31 @@ export component AppWindow inherits Window {
                     root.zoom-fit();
                     return accept;
                 }
-                if (event.text == "t") {
+                if (event.text == "t" || event.text == "T" || event.text == "ㅅ" || event.text == "\u{0014}") {
                     root.toggle-theme();
                     return accept;
                 }
-                if (event.text == "b") {
+                if (event.text == "b" || event.text == "B" || event.text == "ㅠ" || event.text == "\u{0002}") {
                     root.sidebar-visible = !root.sidebar-visible;
+                    return accept;
+                }
+            }
+            if (event.text == Key.F3 && root.has-doc) {
+                if (event.modifiers.shift) {
+                    root.search-prev();
+                } else {
+                    root.search-next();
+                }
+                return accept;
+            }
+            return reject;
+        }
+        key-pressed(event) => {
+            if (event.modifiers.control) {
+                if (event.text == "z" || event.text == "Z" || event.text == "ㅋ" || event.text == "\u{001a}") {
+                    if (root.can-undo) {
+                        root.undo();
+                    }
                     return accept;
                 }
                 return reject;
@@ -735,14 +756,6 @@ export component AppWindow inherits Window {
                     root.set-tool(6);
                     return accept;
                 }
-            }
-            if (event.text == Key.F3) {
-                if (event.modifiers.shift) {
-                    root.search-prev();
-                } else {
-                    root.search-next();
-                }
-                return accept;
             }
             if (event.text == Key.PageDown || event.text == " ") {
                 root.scroll-by(root.view-h * 0.9);
@@ -1431,6 +1444,7 @@ export component AppWindow inherits Window {
                             pointer-event(event) => {
                                 if (event.button == PointerEventButton.left) {
                                     if (event.kind == PointerEventKind.down) {
+                                        keys.focus();
                                         if (root.tool == 3 || root.tool == 4) {
                                             root.pen-start(p.index, self.mouse-x, self.mouse-y);
                                         }

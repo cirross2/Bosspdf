@@ -290,6 +290,7 @@ impl App {
         ui.set_pen_page(-1);
         ui.set_pen_path("".into());
         ui.set_has_doc(true);
+        ui.invoke_focus_keys();
         self.relayout(None);
         self.refresh_thumbs();
         self.claim_document(&path);
@@ -2530,4 +2531,79 @@ fn main() -> Result<(), slint::PlatformError> {
     drain_events(); // 창을 만드는 동안 먼저 도착한 결과 처리
     trace::mark("이벤트 루프 진입");
     ui.run()
+}
+
+#[cfg(test)]
+mod shortcut_tests {
+    use super::*;
+    use slint::platform::software_renderer::{MinimalSoftwareWindow, RepaintBufferType};
+    use slint::platform::{Key, Platform, WindowAdapter, WindowEvent};
+    use slint::SharedString;
+    use std::cell::Cell;
+
+    struct TestPlatform;
+    impl Platform for TestPlatform {
+        fn create_window_adapter(&self) -> Result<Rc<dyn WindowAdapter>, slint::PlatformError> {
+            let win = MinimalSoftwareWindow::new(RepaintBufferType::NewBuffer);
+            win.set_size(slint::PhysicalSize::new(1000, 700));
+            Ok(win)
+        }
+    }
+
+    fn send_ctrl_key(ui: &AppWindow, key: &str) {
+        let w = ui.window();
+        let ctrl: SharedString = Key::Control.into();
+        let k: SharedString = key.into();
+        w.dispatch_event(WindowEvent::KeyPressed { text: ctrl.clone() });
+        w.dispatch_event(WindowEvent::KeyPressed { text: k.clone() });
+        w.dispatch_event(WindowEvent::KeyReleased { text: k });
+        w.dispatch_event(WindowEvent::KeyReleased { text: ctrl });
+    }
+
+    #[test]
+    fn ctrl_f_and_f3_shortcuts_work_across_layouts_and_focus() {
+        let _ = slint::platform::set_platform(Box::new(TestPlatform));
+        let ui = AppWindow::new().expect("AppWindow init");
+        ui.window().set_size(slint::PhysicalSize::new(1000, 700));
+
+        let next_count = Rc::new(Cell::new(0));
+        let prev_count = Rc::new(Cell::new(0));
+        {
+            let c = next_count.clone();
+            ui.on_search_next(move || c.set(c.get() + 1));
+        }
+        {
+            let c = prev_count.clone();
+            ui.on_search_prev(move || c.set(c.get() + 1));
+        }
+
+        // 문서가 열리지 않은 상태에서는 Ctrl+F로 검색창이 열리지 않아야 한다
+        ui.set_has_doc(false);
+        ui.invoke_focus_keys();
+        send_ctrl_key(&ui, "f");
+        assert!(!ui.get_search_visible());
+
+        // 문서가 열린 뒤 영문 소문자, 대문자, 한글 자판(ㄹ), 제어코드(\u{0006}) 모두 검색창을 열어야 한다
+        ui.set_has_doc(true);
+        for key in ["f", "F", "ㄹ", "\u{0006}"] {
+            ui.set_search_visible(false);
+            ui.invoke_focus_keys();
+            send_ctrl_key(&ui, key);
+            assert!(ui.get_search_visible(), "Ctrl+{key:?} did not open search bar");
+        }
+
+        // 검색 입력창에 포커스가 있는 상태에서도 capture-key-pressed로 F3 / Shift+F3가 동작해야 한다
+        let w = ui.window();
+        let f3: SharedString = Key::F3.into();
+        let shift: SharedString = Key::Shift.into();
+        w.dispatch_event(WindowEvent::KeyPressed { text: f3.clone() });
+        w.dispatch_event(WindowEvent::KeyReleased { text: f3.clone() });
+        assert_eq!(next_count.get(), 1);
+
+        w.dispatch_event(WindowEvent::KeyPressed { text: shift.clone() });
+        w.dispatch_event(WindowEvent::KeyPressed { text: f3.clone() });
+        w.dispatch_event(WindowEvent::KeyReleased { text: f3 });
+        w.dispatch_event(WindowEvent::KeyReleased { text: shift });
+        assert_eq!(prev_count.get(), 1);
+    }
 }
